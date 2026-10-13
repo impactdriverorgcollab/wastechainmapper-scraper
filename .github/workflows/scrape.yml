@@ -7,17 +7,25 @@ on:
     - cron: "0 18 * * *"
   workflow_dispatch: # allow manual trigger from GitHub UI
 
+# A manual run started during a scheduled one waits instead of running twice at once.
+concurrency:
+  group: news-scrape
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    # Only the secrets the one-shot run needs. The WhatsApp secrets belong to server mode.
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      # rules (free, no key) unless you set a repository variable EXTRACTOR=claude and add the key secret.
+      EXTRACTOR: ${{ vars.EXTRACTOR || 'rules' }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      WHATSAPP_VERIFY_TOKEN: ${{ secrets.WHATSAPP_VERIFY_TOKEN }}
-      WHATSAPP_ACCESS_TOKEN: ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
-      WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
 
     steps:
       - uses: actions/checkout@v4

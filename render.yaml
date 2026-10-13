@@ -1,3 +1,7 @@
+# Server mode alternative to the GitHub Actions schedule. Use ONE of the two, not both.
+#
+# This worker only runs the twice-daily scrape (worker.py). It does not serve the
+# WhatsApp webhook: that needs a web service running `uvicorn main:app` (see Procfile).
 services:
   - type: worker
     name: wastewatch-scraper
@@ -8,10 +12,4 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: ANTHROPIC_API_KEY
-        sync: false
-      - key: WHATSAPP_VERIFY_TOKEN
-        sync: false
-      - key: WHATSAPP_ACCESS_TOKEN
-        sync: false
-      - key: WHATSAPP_PHONE_NUMBER_ID
         sync: false

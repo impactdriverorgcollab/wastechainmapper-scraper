@@ -1,56 +1,113 @@
 """
-News scrapers using RSS feeds — avoids 403 blocks from direct search-page scraping.
+News scrapers using RSS feeds, which avoids the 403 blocks that direct search-page scraping gets.
 
 Sources:
   - Google News RSS  (keyword search, aggregates Vanguard / Punch / Tide / Guardian)
-  - Vanguard RSS     (general feed, filtered by keywords)
-  - Punch RSS        (general feed, filtered by keywords)
+  - Vanguard RSS     (general national feed, filtered by waste and Rivers State terms)
+  - Punch RSS        (general national feed, filtered the same way)
+
+The work is split in two so the caller can skip already-processed articles before any
+article page is downloaded:
+
+    candidates = collect_candidates()          # feed items only, cheap
+    candidates = [c for c in candidates if not already_seen(c.feed_url)]
+    articles   = fetch_articles(candidates)    # downloads and cleans the article pages
 """
 
+import base64
+import json
 import logging
+import re
+import threading
+import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional
+from urllib.parse import quote, urlparse
+
 import httpx
 from bs4 import BeautifulSoup
 
+from app.config import settings
+from app.waste_terms import is_waste_story, mentions_material
+
 log = logging.getLogger(__name__)
 
+# Google News searches. Each one names a specific kind of event (dumping, a refuse heap, an
+# evacuation) together with a place, because a broad word such as "waste" or "pollution" brings
+# back gas flaring, oil spills, floods and stories from other countries. Quotes and OR work in
+# Google News search.
 KEYWORDS = [
-    "illegal dumping Rivers State",
-    "waste dumping Port Harcourt",
-    "refuse dump Rivers",
-    "environmental pollution Rivers State",
-    "waste collection Rivers State",
-    "refuse collection Port Harcourt",
-    "waste evacuation Rivers",
-    "clean-up Rivers State environment",
+    '"illegal dumping" "Port Harcourt"',
+    '"illegal dumping" "Rivers State"',
+    '"refuse" "Port Harcourt" heap OR dump OR uncollected',
+    '"dumpsite" "Rivers State"',
+    '"refuse dump" "Obio/Akpor"',
+    'RIWAMA refuse evacuation',
+    '"heaps of refuse" OR "heaps of garbage" OR "mountain of refuse" Rivers',
+    '"uncollected refuse" OR "uncollected garbage" Port Harcourt',
+    '"refuse" Eleme OR Oyigbo OR Ikwerre OR Etche OR Okrika dump',
+    '"waste evacuation" OR "refuse evacuation" Rivers',
 ]
+ITEMS_PER_KEYWORD = 15
+ITEMS_PER_GENERAL_FEED = 50
 
-KEYWORD_FILTER = [
-    "dump", "waste", "refuse", "pollution", "illegal dump",
-    "sanitation", "sewage", "rivers state", "port harcourt",
-    "collection", "evacuation", "clean-up", "cleanup", "remediation",
-]
+# What counts as a waste story is defined once, with precise phrases, in app/waste_terms.py:
+# refuse being dumped, piling up, blocking drains, or being cleared. The bare words "waste",
+# "pollution", "flood" or "oil spill" are not enough on their own.
+
+# National feeds carry stories from all over Nigeria, so they must also mention the region.
+# Google News searches already contain the place in the query and skip this check.
+LOCATION_TERMS = (
+    "rivers state", "port harcourt", "niger delta", "obio", "akpor", "eleme", "ikwerre", "emohua",
+    "ahoada", "ogba", "egbema", "ndoni", "khana", "gokana", "etche", "okrika", "degema",
+    "asari-toru", "abua", "odual", "andoni", "opobo", "bonny", "akuku", "oyigbo", "omuma",
+    "tai ", "ogu/bolo", "ogoni", "riwama", "rumuokoro", "diobu", "trans amadi", "trans-amadi",
+)
+
+GENERAL_FEEDS = (
+    ("https://www.vanguardngr.com/feed/", "vanguardngr.com"),
+    ("https://punchng.com/feed/", "punchng.com"),
+)
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; WasteWatchBot/0.1; "
-        "+https://github.com/juniorforge/wastewatch)"
+        "Mozilla/5.0 (compatible; WasteChainMapperBot/0.2; "
+        "+https://github.com/impactdriverorgcollab/wastechainmapper-scraper)"
     )
 }
+
+FETCH_WORKERS = 6
+GOOGLE_NEWS_HOST = "news.google.com"
+
+
+@dataclass
+class Candidate:
+    """A feed item that passed the cheap filters but whose page has not been downloaded."""
+    title: str
+    feed_url: str
+    description: str
+    published_at: Optional[datetime]
+    source: str
 
 
 @dataclass
 class ScrapedArticle:
     title: str
-    url: str
+    url: str                       # publisher URL when known, otherwise the feed URL
     summary: str
     full_text: str
     published_at: Optional[datetime]
     source: str
+    feed_url: str = ""             # the URL as it appeared in the feed (used for de-duplication)
+    full_text_fetched: bool = True  # False when only the headline and summary are available
+
+    def __post_init__(self):
+        if not self.feed_url:
+            self.feed_url = self.url
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -66,25 +123,26 @@ def _fetch_text(url: str, timeout: int = 20) -> Optional[str]:
 
 
 def _parse_rss(xml_text: str) -> list[dict]:
-    """Return list of {title, link, description, pubDate} dicts from an RSS feed."""
+    """Return list of {title, link, description, published_at} dicts from an RSS 2.0 feed."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         log.warning("RSS parse error: %s", exc)
         return []
 
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
     items = []
     for item in root.iter("item"):
         def _t(tag: str) -> str:
             el = item.find(tag)
             return el.text.strip() if el is not None and el.text else ""
 
-        pub_raw = _t("pubDate")
         published_at = None
+        pub_raw = _t("pubDate")
         if pub_raw:
             try:
                 published_at = parsedate_to_datetime(pub_raw)
+                if published_at.tzinfo is None:
+                    published_at = published_at.replace(tzinfo=timezone.utc)
             except Exception:
                 pass
 
@@ -97,9 +155,140 @@ def _parse_rss(xml_text: str) -> list[dict]:
     return items
 
 
-def _is_relevant(title: str, description: str) -> bool:
-    combined = (title + " " + description).lower()
-    return any(kw in combined for kw in KEYWORD_FILTER)
+def _plain(html: str) -> str:
+    # Plain text such as "Waste.pdf" looks like a file name to the parser and triggers a warning.
+    if "<" not in (html or ""):
+        return (html or "").strip()
+    return BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+
+
+_REGION_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(t.strip()) for t in LOCATION_TERMS) + r"|rivers)\b"
+)
+_CROSS_RIVER_RE = re.compile(r"\bcross[ -]rivers?\b")
+
+
+def mentions_region(text: str) -> bool:
+    """True if the text names Rivers State, Port Harcourt, a Rivers LGA or similar. 'Cross River' does not count."""
+    lowered = _CROSS_RIVER_RE.sub(" ", text.lower())
+    return bool(_REGION_RE.search(lowered))
+
+
+def is_relevant(title: str, description: str, require_location: bool) -> bool:
+    """
+    Is this feed item worth downloading?
+
+    require_location=True is for the national feeds, which carry the whole country and no search
+    filter, so the item must show a precise dumping or refuse-collection story AND name the region.
+
+    require_location=False is for Google News searches. Google has already matched our precise
+    phrases against the whole article, but the feed only gives a headline and snippet, so demanding
+    the phrase there would drop real stories. They only need to mention a refuse material. The
+    strict rules then judge the full article after it is downloaded.
+    """
+    combined = f"{title} {description}"
+    if require_location:
+        return is_waste_story(combined) and mentions_region(combined)
+    return is_waste_story(combined) or mentions_material(combined)
+
+
+def is_recent(published_at: Optional[datetime], max_age_days: Optional[int] = None) -> bool:
+    """Items with no date are kept. The model decides, and the report carries no date."""
+    if published_at is None:
+        return True
+    limit = max_age_days if max_age_days is not None else settings.max_article_age_days
+    return published_at >= datetime.now(timezone.utc) - timedelta(days=limit)
+
+
+def _title_key(title: str) -> str:
+    """Normalised headline for spotting one story syndicated by several outlets."""
+    base = re.sub(r"\s+-\s+[^-]{2,40}$", "", title)  # drop Google's " - Outlet name" suffix
+    return re.sub(r"[^a-z0-9]+", " ", base.lower()).strip()
+
+
+# ── Google News link decoding ─────────────────────────────────────────────────
+# Google News RSS links point to a Google page that redirects with JavaScript, so
+# downloading them returns Google's page and never the story. The page carries a
+# signature that Google's own endpoint exchanges for the publisher URL.
+
+_gnews_cache: dict[str, Optional[str]] = {}
+_gnews_lock = threading.Lock()
+_gnews_slots = threading.BoundedSemaphore(3)  # be gentle: at most 3 requests to Google at once
+_GNEWS_ID = re.compile(r"/(?:rss/)?articles/([^?/]+)")
+
+
+def _legacy_decode(article_id: str) -> Optional[str]:
+    """Older Google News tokens embed the URL in base64. Newer ones (AU_yqL...) do not."""
+    try:
+        padded = article_id + "=" * (-len(article_id) % 4)
+        raw = base64.urlsafe_b64decode(padded)
+    except Exception:
+        return None
+    match = re.search(rb"https?://[^\x00-\x20\x7f-\xff\"<>]+", raw)
+    return match.group(0).decode() if match else None
+
+
+def _gnews_request(url: str, data: Optional[bytes] = None, content_type: Optional[str] = None) -> str:
+    """
+    Plain urllib on purpose. Google answers httpx with its cookie-consent page (so the page
+    holds no signature) but serves Python's standard urllib the real page. The Cookie header
+    helps in regions where the consent page is shown to everyone.
+    """
+    headers = {"User-Agent": HEADERS["User-Agent"], "Cookie": "CONSENT=YES+cb; SOCS=CAI"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with _gnews_slots, urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def resolve_google_news_url(link: str) -> Optional[str]:
+    """Return the publisher URL behind a Google News link, or None if it cannot be decoded."""
+    m = _GNEWS_ID.search(urlparse(link).path)
+    if not m:
+        return None
+    article_id = m.group(1)
+
+    with _gnews_lock:
+        if article_id in _gnews_cache:
+            return _gnews_cache[article_id]
+
+    result = _legacy_decode(article_id)
+    if not result:
+        try:
+            page = _gnews_request(f"https://{GOOGLE_NEWS_HOST}/rss/articles/{article_id}")
+            ts = re.search(r'data-n-a-ts="([^"]+)"', page)
+            sg = re.search(r'data-n-a-sg="([^"]+)"', page)
+            if ts and sg:
+                inner = json.dumps([
+                    "garturlreq",
+                    [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
+                     "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0],
+                    article_id, int(ts.group(1)), sg.group(1),
+                ])
+                body = "f.req=" + quote(json.dumps([[["Fbv4je", inner, None, "generic"]]]))
+                reply = _gnews_request(
+                    f"https://{GOOGLE_NEWS_HOST}/_/DotsSplashUi/data/batchexecute",
+                    data=body.encode(),
+                    content_type="application/x-www-form-urlencoded;charset=UTF-8",
+                )
+                data = json.loads(reply.split("\n\n")[1])
+                url = json.loads(data[0][2])[1]
+                if isinstance(url, str) and url.startswith("http"):
+                    result = url
+            else:
+                log.info("Google News page had no signature (consent page or changed markup)")
+        except Exception as exc:
+            log.info("Could not decode Google News link: %s", exc)
+
+    with _gnews_lock:
+        _gnews_cache[article_id] = result
+    return result
+
+
+# ── Article download ──────────────────────────────────────────────────────────
+
+_CONTENT_SELECTORS = ["article", ".entry-content", ".post-content", ".article-body", "main"]
 
 
 def _fetch_article_text(url: str) -> str:
@@ -107,127 +296,119 @@ def _fetch_article_text(url: str) -> str:
     if not raw:
         return ""
     soup = BeautifulSoup(raw, "html.parser")
-    for selector in ["article", ".entry-content", ".post-content", ".article-body", "main"]:
+    for tag in soup(["script", "style", "nav", "footer", "aside", "form", "noscript"]):
+        tag.decompose()
+    for selector in _CONTENT_SELECTORS:
         el = soup.select_one(selector)
         if el:
-            return el.get_text(separator=" ", strip=True)[:6000]
+            text = el.get_text(separator=" ", strip=True)
+            if len(text) > 200:
+                return text[:6000]
     return soup.get_text(separator=" ", strip=True)[:3000]
 
 
-# ── Google News RSS ───────────────────────────────────────────────────────────
+def _to_article(c: Candidate) -> ScrapedArticle:
+    url = c.feed_url
+    full = ""
 
-def scrape_google_news(keyword: str) -> list[ScrapedArticle]:
-    """
-    Google News RSS aggregates Nigerian outlets without requiring auth.
-    Results include Vanguard, Punch, Guardian, Channels, Tide, etc.
-    """
-    encoded = keyword.replace(" ", "+")
-    url = f"https://news.google.com/rss/search?q={encoded}&hl=en-NG&gl=NG&ceid=NG:en"
+    if urlparse(c.feed_url).hostname == GOOGLE_NEWS_HOST:
+        real = resolve_google_news_url(c.feed_url)
+        if real:
+            url = real
+            full = _fetch_article_text(real)
+        # No fallback download of the Google page itself: it only holds Google's own markup.
+    else:
+        full = _fetch_article_text(c.feed_url)
+
+    return ScrapedArticle(
+        title=c.title,
+        url=url,
+        summary=c.description[:400],
+        full_text=full or c.description,
+        published_at=c.published_at,
+        source=c.source,
+        feed_url=c.feed_url,
+        full_text_fetched=bool(full),
+    )
+
+
+# ── Collection ────────────────────────────────────────────────────────────────
+
+def _google_news_candidates(keyword: str) -> list[Candidate]:
+    url = f"https://news.google.com/rss/search?q={quote(keyword)}&hl=en-NG&gl=NG&ceid=NG:en"
     raw = _fetch_text(url)
     if not raw:
         return []
 
-    items = _parse_rss(raw)
-    results: list[ScrapedArticle] = []
-
-    for item in items[:15]:
-        title = item["title"]
-        link = item["link"]
-        description = BeautifulSoup(item["description"], "html.parser").get_text()
-
-        if not _is_relevant(title, description):
-            continue
-
-        full = _fetch_article_text(link)
-        results.append(ScrapedArticle(
-            title=title,
-            url=link,
-            summary=description[:400],
-            full_text=full or description,
-            published_at=item["published_at"],
-            source="google_news",
-        ))
-
-    log.info("Google News RSS: %d relevant articles for '%s'", len(results), keyword)
-    return results
+    out: list[Candidate] = []
+    for item in _parse_rss(raw)[:ITEMS_PER_KEYWORD]:
+        description = _plain(item["description"])
+        # The place is already in the search query, so only the waste terms are required.
+        if is_relevant(item["title"], description, require_location=False) and is_recent(item["published_at"]):
+            out.append(Candidate(item["title"], item["link"], description, item["published_at"], "google_news"))
+    log.info("Google News RSS: %d candidates for '%s'", len(out), keyword)
+    return out
 
 
-# ── Vanguard RSS ──────────────────────────────────────────────────────────────
-
-def scrape_vanguard_rss() -> list[ScrapedArticle]:
-    raw = _fetch_text("https://www.vanguardngr.com/feed/")
+def _general_feed_candidates(feed_url: str, source: str) -> list[Candidate]:
+    raw = _fetch_text(feed_url)
     if not raw:
         return []
 
-    items = _parse_rss(raw)
-    results: list[ScrapedArticle] = []
+    out: list[Candidate] = []
+    for item in _parse_rss(raw)[:ITEMS_PER_GENERAL_FEED]:
+        description = _plain(item["description"])
+        if is_relevant(item["title"], description, require_location=True) and is_recent(item["published_at"]):
+            out.append(Candidate(item["title"], item["link"], description, item["published_at"], source))
+    log.info("%s RSS: %d candidates", source, len(out))
+    return out
 
-    for item in items[:50]:
-        if not _is_relevant(item["title"], item["description"]):
+
+def collect_candidates() -> list[Candidate]:
+    """Read every feed and return de-duplicated candidates. Downloads no article pages."""
+    found: list[Candidate] = []
+    for keyword in KEYWORDS:
+        found.extend(_google_news_candidates(keyword))
+    for feed_url, source in GENERAL_FEEDS:
+        found.extend(_general_feed_candidates(feed_url, source))
+
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    unique: list[Candidate] = []
+    for c in found:
+        key = _title_key(c.title)
+        if not c.feed_url or c.feed_url in seen_urls or (key and key in seen_titles):
             continue
-        description = BeautifulSoup(item["description"], "html.parser").get_text()
-        full = _fetch_article_text(item["link"])
-        results.append(ScrapedArticle(
-            title=item["title"],
-            url=item["link"],
-            summary=description[:400],
-            full_text=full or description,
-            published_at=item["published_at"],
-            source="vanguardngr.com",
-        ))
+        seen_urls.add(c.feed_url)
+        if key:
+            seen_titles.add(key)
+        unique.append(c)
 
-    log.info("Vanguard RSS: %d relevant articles", len(results))
-    return results
+    log.info("News scrape: %d unique candidates from %d feed items", len(unique), len(found))
+    return unique
 
 
-# ── Punch RSS ─────────────────────────────────────────────────────────────────
-
-def scrape_punch_rss() -> list[ScrapedArticle]:
-    raw = _fetch_text("https://punchng.com/feed/")
-    if not raw:
+def fetch_articles(candidates: list[Candidate]) -> list[ScrapedArticle]:
+    """Download and clean the article pages, several at a time."""
+    if not candidates:
         return []
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        articles = list(pool.map(_to_article, candidates))
 
-    items = _parse_rss(raw)
-    results: list[ScrapedArticle] = []
-
-    for item in items[:50]:
-        if not _is_relevant(item["title"], item["description"]):
+    # Two feed links can decode to the same publisher URL.
+    seen: set[str] = set()
+    unique: list[ScrapedArticle] = []
+    for a in articles:
+        if a.url in seen:
             continue
-        description = BeautifulSoup(item["description"], "html.parser").get_text()
-        full = _fetch_article_text(item["link"])
-        results.append(ScrapedArticle(
-            title=item["title"],
-            url=item["link"],
-            summary=description[:400],
-            full_text=full or description,
-            published_at=item["published_at"],
-            source="punchng.com",
-        ))
+        seen.add(a.url)
+        unique.append(a)
 
-    log.info("Punch RSS: %d relevant articles", len(results))
-    return results
+    full = sum(1 for a in unique if a.full_text_fetched)
+    log.info("Fetched %d articles (%d with full text, %d headline only)", len(unique), full, len(unique) - full)
+    return unique
 
-
-# ── Combined runner ───────────────────────────────────────────────────────────
 
 def run_all_news_scrapers() -> list[ScrapedArticle]:
-    articles: list[ScrapedArticle] = []
-
-    # Google News RSS — keyword-targeted, best signal-to-noise
-    for keyword in KEYWORDS[:3]:
-        articles.extend(scrape_google_news(keyword))
-
-    # General RSS feeds — catch anything keyword search missed
-    articles.extend(scrape_vanguard_rss())
-    articles.extend(scrape_punch_rss())
-
-    # Deduplicate by URL
-    seen: set[str] = set()
-    unique = []
-    for a in articles:
-        if a.url and a.url not in seen:
-            seen.add(a.url)
-            unique.append(a)
-
-    log.info("News scrape total: %d unique articles", len(unique))
-    return unique
+    """Convenience wrapper: collect and fetch everything, with no skip list."""
+    return fetch_articles(collect_candidates())

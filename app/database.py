@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from app.config import settings
 
@@ -18,3 +18,20 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def ensure_schema(db) -> None:
+    """
+    Create the scraper's own bookkeeping table if the API migration has not run yet.
+    The same table is defined in wastewatch-api/prisma/migrations/20261011000000_*,
+    so this is a no-op once that migration is applied.
+    """
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS seen_articles (
+            url        TEXT        PRIMARY KEY,
+            source     TEXT,
+            outcome    TEXT        NOT NULL,
+            first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """))
+    db.commit()

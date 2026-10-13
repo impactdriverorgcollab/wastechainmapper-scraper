@@ -1,6 +1,7 @@
 """
 One-shot runner for GitHub Actions.
-Runs the news scrape job once and exits — no server, no scheduler.
+Runs the news scrape job once and exits: no server, no scheduler.
+Exits with status 1 if the job fails, so the Actions run turns red and GitHub emails you.
 """
 
 import logging
@@ -8,7 +9,7 @@ import sys
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     stream=sys.stdout,
 )
 
