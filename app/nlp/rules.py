@@ -39,6 +39,11 @@ _COARSE = {
 _MIN_NAME_LENGTH = 4
 
 
+def is_whole_area(name: str) -> bool:
+    """True for a name that covers a whole LGA or the state, so it cannot be a pin."""
+    return normalise(name) in _COARSE
+
+
 def find_places(title: str, body: str, place_index: dict[str, str]) -> list[str]:
     """
     Gazetteer places named in the text, best first: specific before coarse, the headline before the
@@ -71,6 +76,61 @@ def find_places(title: str, body: str, place_index: dict[str, str]) -> list[str]
     return [name for *_, name in sorted(found.values()) if normalise(name) not in _COARSE]
 
 
+def near_the_evidence(title: str, text: str, evidence: list[str], places: list[str], place_index: dict[str, str]) -> list[str]:
+    """
+    Keeps only places named in the headline, or in or beside a sentence about the waste. A place named
+    elsewhere in the story, such as where a speaker is from, is not where the waste is, and a pin there
+    would claim something the story does not.
+    """
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    hits = {i for i, s in enumerate(sentences) if any(e.lower() in s.lower() for e in evidence)}
+    nearby = {j for i in hits for j in (i - 1, i, i + 1) if 0 <= j < len(sentences)}
+    window = " ".join([normalise(title), *(normalise(sentences[j]) for j in sorted(nearby))])
+    window = f" {window} "
+
+    def named(place: str) -> bool:
+        return any(official == place and f" {key} " in window for key, official in place_index.items())
+
+    return [p for p in places if named(p)]
+
+
+# The 23 local government areas, and the ways the news writes them. normalise() has already turned
+# "Obio/Akpor" and "Obio-Akpor" into the same text. "Tai" is left out of the plain names because it
+# is also a common word and surname, so it only counts as "Tai LGA" or "Tai Local Government".
+_AREAS = {
+    normalise(written): lga for written, lga in (
+        ("Abua/Odual", "Abua/Odual"), ("Ahoada East", "Ahoada East"), ("Ahoada West", "Ahoada West"),
+        ("Akuku-Toru", "Akuku-Toru"), ("Andoni", "Andoni"), ("Asari-Toru", "Asari-Toru"), ("Bonny", "Bonny"),
+        ("Degema", "Degema"), ("Eleme", "Eleme"), ("Emohua", "Emohua"), ("Emuoha", "Emohua"), ("Etche", "Etche"),
+        ("Gokana", "Gokana"), ("Ikwerre", "Ikwerre"), ("Khana", "Khana"), ("Obio-Akpor", "Obio-Akpor"),
+        ("Obio Akpor", "Obio-Akpor"), ("Ogba/Egbema/Ndoni", "Ogba/Egbema/Ndoni"), ("ONELGA", "Ogba/Egbema/Ndoni"),
+        ("Ogu/Bolo", "Ogu/Bolo"), ("Okrika", "Okrika"), ("Omuma", "Omuma"), ("Omumma", "Omuma"),
+        ("Opobo/Nkoro", "Opobo/Nkoro"), ("Oyigbo", "Oyigbo"), ("Port Harcourt", "Port Harcourt"),
+        ("Portharcourt", "Port Harcourt"), ("Tai LGA", "Tai"), ("Tai Local Government", "Tai"),
+    )
+}
+MAX_AREAS_PER_STORY = 3
+
+
+def find_areas(title: str, body: str) -> list[str]:
+    """
+    The local government areas a story names, headline first. For a story with no community named,
+    this is as exact as the place can honestly get, so it is counted against the area and gets no pin.
+    "Ikwerre Road" is a street in Port Harcourt, not the Ikwerre area, so a name followed by a street word is skipped.
+    """
+    text = f" {normalise(title)} . {normalise(body)} "
+    found: list[tuple[int, str]] = []
+    for key, lga in _AREAS.items():
+        for match in re.finditer(rf" {re.escape(key)}(?= )", text):
+            following = text[match.end():].split(maxsplit=1)
+            if following and following[0] in ("road", "street", "expressway", "junction", "roundabout", "bypass"):
+                continue
+            found.append((match.start(), lga))
+            break
+    ordered = list(dict.fromkeys(lga for _, lga in sorted(found)))
+    return ordered[:MAX_AREAS_PER_STORY]
+
+
 def _sentence_with(text: str, patterns: list[str]) -> Optional[str]:
     """The first sentence containing one of the evidence phrases, for the summary."""
     if not patterns:
@@ -99,6 +159,7 @@ def extract(
     dumping = wt.dumping_evidence(text) if in_region else []
     collection = wt.collection_evidence(text) if in_region else []
     places = find_places(title, body, place_index) if (dumping or collection) else []
+    places = near_the_evidence(title, text, dumping + collection, places, place_index)
 
     summary = _sentence_with(text, dumping or collection) or title[:300]
 

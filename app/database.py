@@ -34,4 +34,19 @@ def ensure_schema(db) -> None:
             first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
     """))
+    # Stories that name a local government area but no community. Same table as the API migration
+    # 20261101000000_area_mentions.
+    db.execute(text("""
+        CREATE TABLE IF NOT EXISTS area_mentions (
+            id           UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+            lga          TEXT        NOT NULL,
+            report_id    UUID,
+            title        TEXT        NOT NULL,
+            source_url   TEXT        NOT NULL,
+            source       TEXT,
+            published_at TIMESTAMPTZ,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (lga, source_url)
+        )
+    """))
     db.commit()

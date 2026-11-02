@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import SessionLocal, ensure_schema
-from app.geocoding.resolver import GeoResult, place_index, resolve_any
+from app.geocoding.resolver import GeoResult, place_index, resolve_any, resolve_in_gazetteer
 from app.nlp import rules
 from app.nlp.extractor import ExtractionResult, extract_from_text, waste_type_to_enum
 from app.scrapers.news import ScrapedArticle, collect_candidates, fetch_articles, mentions_region
@@ -52,6 +52,7 @@ class RunStats:
     created_flows: int = 0
     created_sites: int = 0
     linked_sites: int = 0
+    area_mentions: int = 0
     skipped_seen: int = 0
     not_relevant: int = 0
     extraction_failed: int = 0
@@ -64,6 +65,7 @@ class RunStats:
             "flows": self.created_flows,
             "sites_created": self.created_sites,
             "sites_linked": self.linked_sites,
+            "area_mentions": self.area_mentions,
             "skipped": self.skipped_seen + self.not_relevant,
             "skipped_seen": self.skipped_seen,
             "not_relevant": self.not_relevant,
@@ -232,12 +234,14 @@ def _publish_unconfirmed_site(
     article: ScrapedArticle,
     geo: GeoResult,
     waste_type: str,
+    main_place: bool = True,
 ) -> str:
     """
     Puts a located dumping report on the map as an UNCONFIRMED site (tier LOW), or adds the report
     to the site that is already there. A reviewer upgrades it later: corroborating makes it
     corroborated, field-verifying makes it field-verified. Rejecting every report hides it again.
-    Returns "created" or "linked".
+    A story can name several places, so main_place=False adds a pin without moving the report's own
+    link. Every pin lists the report in source_report_ids. Returns "created" or "linked".
     """
     name = geo.display_name or ""
     existing = db.execute(text(_SAME_SITE_SQL), {"lat": geo.latitude, "lng": geo.longitude, "name": name}).fetchone()
@@ -274,9 +278,46 @@ def _publish_unconfirmed_site(
         site_id = str(row[0])
         outcome = "created"
 
-    db.execute(text("UPDATE reports SET linked_site_id = CAST(:sid AS uuid) WHERE id = CAST(:rid AS uuid)"),
-               {"sid": site_id, "rid": report_id})
+    if main_place:
+        db.execute(text("UPDATE reports SET linked_site_id = CAST(:sid AS uuid) WHERE id = CAST(:rid AS uuid)"),
+                   {"sid": site_id, "rid": report_id})
     return outcome
+
+
+def _publish_other_places(
+    db: Session, report_id: str, article, places: list[str], skip: Optional[str], waste_type: str, stats: "RunStats",
+) -> None:
+    """
+    A story that lists several places gets a pin for each, each one unconfirmed. Only places in our own
+    list qualify, and never a name that covers a whole LGA.
+    """
+    for place in places:
+        if place == skip or rules.is_whole_area(place):
+            continue
+        geo = resolve_in_gazetteer(place, db)
+        if geo is None:
+            continue
+        if _publish_unconfirmed_site(db, report_id, article, geo, waste_type, main_place=False) == "created":
+            stats.created_sites += 1
+        else:
+            stats.linked_sites += 1
+
+
+def _record_area_mentions(db: Session, report_id: Optional[str], title: str, url: str, source: Optional[str],
+                         published_at, areas: list[str]) -> int:
+    """
+    Counts a story against the areas it names. Used when a story has no place exact enough for a pin,
+    so it still shows on the map as a count for the whole area. Returns how many rows were new.
+    """
+    added = 0
+    for lga in areas:
+        result = db.execute(text("""
+            INSERT INTO area_mentions (lga, report_id, title, source_url, source, published_at)
+            VALUES (:lga, CAST(:rid AS uuid), :title, :url, :source, :published_at)
+            ON CONFLICT (lga, source_url) DO NOTHING
+        """), {"lga": lga, "rid": report_id, "title": title[:300], "url": url, "source": source, "published_at": published_at})
+        added += result.rowcount or 0
+    return added
 
 
 # ── One article ───────────────────────────────────────────────────────────────
@@ -351,6 +392,13 @@ def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> O
                 stats.created_sites += 1
             else:
                 stats.linked_sites += 1
+            _publish_other_places(db, report_id, article, extraction["location_mentions"], matched, waste_type, stats)
+        else:
+            # No pin. The story still counts towards the area it names.
+            stats.area_mentions += _record_area_mentions(
+                db, report_id, article.title, article.url, article.source, article.published_at,
+                rules.find_areas(article.title, article.full_text),
+            )
         outcomes.append("report")
 
     return "+".join(outcomes) if outcomes else "collection_without_location"

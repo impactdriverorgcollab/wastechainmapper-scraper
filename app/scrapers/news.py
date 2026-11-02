@@ -2,9 +2,12 @@
 News scrapers using RSS feeds, which avoids the 403 blocks that direct search-page scraping gets.
 
 Sources:
-  - Google News RSS  (keyword search, aggregates Vanguard / Punch / Tide / Guardian)
-  - Vanguard RSS     (general national feed, filtered by waste and Rivers State terms)
-  - Punch RSS        (general national feed, filtered the same way)
+  - Google News RSS  (keyword searches, plus searches for named communities and LGAs)
+  - General feeds    (newspapers, TV stations' websites and an environment site, filtered by waste
+                      and Rivers State terms)
+
+Many feeds carry the whole article. When one does, the article page is not downloaded at all, which
+avoids the publishers that refuse automated visitors.
 
 The work is split in two so the caller can skip already-processed articles before any
 article page is downloaded:
@@ -19,6 +22,8 @@ import json
 import logging
 import re
 import threading
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -51,8 +56,36 @@ KEYWORDS = [
     '"uncollected refuse" OR "uncollected garbage" Port Harcourt',
     '"refuse" Eleme OR Oyigbo OR Ikwerre OR Etche OR Okrika dump',
     '"waste evacuation" OR "refuse evacuation" Rivers',
+    '"Rivers State Waste Management Agency"',
+    'RIWAMA dumpsite OR refuse OR waste',
+    '"blocked drains" OR "blocked drainage" "Port Harcourt"',
+    'flood refuse drains "Port Harcourt"',
+    '"Port Harcourt" residents refuse stench',
 ]
-ITEMS_PER_KEYWORD = 15
+
+# Places news stories actually name, searched in small groups. A search for a community finds the
+# local story that a search for "Port Harcourt" misses. Each group stays short: Google News drops
+# results when a query grows long.
+SEARCH_PLACES = (
+    "Rumuola", "Rumuokoro", "Rumuokwuta", "Rumuigbo", "Rumuodara", "Rumuibekwe",
+    "Rumuomasi", "Rumuogba", "Rumueme", "Rukpokwu", "Rumuolumeni", "Rumuodomaya",
+    "Diobu", "Mile 1", "Mile 2", "Mile 3", "Mile 4", "Borokiri", "D-Line",
+    "Trans Amadi", "Woji", "Elelenwo", "Eliozu", "Elekahia", "Oroworukwo",
+    "Choba", "Aluu", "Alakahia", "Ozuoba", "Iwofe", "Nkpolu",
+    "Oyigbo", "Eleme", "Onne", "Ogbogoro", "Igwuruta", "Abuloma",
+    "Okrika", "Bori", "Ahoada", "Omoku", "Buguma", "Bonny",
+    "Opobo", "Isiokpo", "Omagwa", "Etche", "Degema", "Abonnema",
+)
+PLACES_PER_SEARCH = 6
+
+
+def place_searches() -> list[str]:
+    """One search per small group of places, for example: refuse OR dumpsite ("Woji" OR "Choba")."""
+    groups = [SEARCH_PLACES[i:i + PLACES_PER_SEARCH] for i in range(0, len(SEARCH_PLACES), PLACES_PER_SEARCH)]
+    return ['refuse OR dumpsite OR garbage OR "blocked drain" (' + " OR ".join(f'"{p}"' for p in g) + ")" for g in groups]
+
+
+ITEMS_PER_KEYWORD = 30
 ITEMS_PER_GENERAL_FEED = 50
 
 # What counts as a waste story is defined once, with precise phrases, in app/waste_terms.py:
@@ -61,17 +94,44 @@ ITEMS_PER_GENERAL_FEED = 50
 
 # National feeds carry stories from all over Nigeria, so they must also mention the region.
 # Google News searches already contain the place in the query and skip this check.
+# Names shared with places elsewhere stay out: Ogba is also a district of Lagos, and Tai is a surname
+# and part of a university name in Ogun State. They count only in the full forms below.
 LOCATION_TERMS = (
     "rivers state", "port harcourt", "niger delta", "obio", "akpor", "eleme", "ikwerre", "emohua",
-    "ahoada", "ogba", "egbema", "ndoni", "khana", "gokana", "etche", "okrika", "degema",
+    "ahoada", "ogba/egbema", "ogba egbema", "ogba-egbema", "onelga", "egbema", "ndoni", "khana", "gokana", "etche", "okrika", "degema",
     "asari-toru", "abua", "odual", "andoni", "opobo", "bonny", "akuku", "oyigbo", "omuma",
-    "tai ", "ogu/bolo", "ogoni", "riwama", "rumuokoro", "diobu", "trans amadi", "trans-amadi",
+    "tai lga", "tai local government", "ogu/bolo", "ogoni", "riwama", "rumuokoro", "diobu", "trans amadi", "trans-amadi",
 )
 
+# Publishers' own RSS feeds, which they offer for this kind of use. Guardian, The Nation and
+# Independent refuse automated readers even on their feeds, so they are not listed. National feeds
+# only hold the latest items, so they catch stories as they appear rather than looking back.
 GENERAL_FEEDS = (
     ("https://www.vanguardngr.com/feed/", "vanguardngr.com"),
     ("https://punchng.com/feed/", "punchng.com"),
+    ("https://www.thetidenewsonline.com/feed/", "thetidenewsonline.com"),   # the Rivers State paper
+    ("https://www.nigerdeltatoday.com/feed/", "nigerdeltatoday.com"),
+    ("https://www.environewsnigeria.com/feed/", "environewsnigeria.com"),
+    ("https://www.environewsnigeria.com/?s=rivers&feed=rss2", "environewsnigeria.com"),
+    ("https://www.environewsnigeria.com/?s=port+harcourt&feed=rss2", "environewsnigeria.com"),
+    ("https://www.arise.tv/feed/", "arise.tv"),
+    ("https://www.channelstv.com/feed/", "channelstv.com"),
+    ("https://www.tvcnews.tv/feed/", "tvcnews.tv"),
+    ("https://www.ripplesnigeria.com/feed/", "ripplesnigeria.com"),
+    ("https://dailypost.ng/feed/", "dailypost.ng"),
+    ("https://thesun.ng/feed/", "thesun.ng"),
+    ("https://tribuneonlineng.com/feed/", "tribuneonlineng.com"),
+    ("https://www.premiumtimesng.com/feed/", "premiumtimesng.com"),
+    ("https://www.blueprint.ng/feed/", "blueprint.ng"),
+    ("https://saharareporters.com/rss.xml", "saharareporters.com"),
+    ("https://businessday.ng/feed/", "businessday.ng"),
 )
+
+# Some feeds are slow to answer, and the Rivers paper is one of them.
+FEED_TIMEOUT_SECONDS = 30
+# A feed's text counts as the whole article only if it is at least this long.
+MIN_FEED_ARTICLE_CHARS = 400
+CONTENT_ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
 
 HEADERS = {
     "User-Agent": (
@@ -92,6 +152,7 @@ class Candidate:
     description: str
     published_at: Optional[datetime]
     source: str
+    content: str = ""              # the whole article, when the feed carries it
 
 
 @dataclass
@@ -123,7 +184,7 @@ def _fetch_text(url: str, timeout: int = 20) -> Optional[str]:
 
 
 def _parse_rss(xml_text: str) -> list[dict]:
-    """Return list of {title, link, description, published_at} dicts from an RSS 2.0 feed."""
+    """Return list of {title, link, description, content, published_at} dicts from an RSS 2.0 feed."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -150,6 +211,7 @@ def _parse_rss(xml_text: str) -> list[dict]:
             "title": _t("title"),
             "link": _t("link"),
             "description": _t("description"),
+            "content": _t(CONTENT_ENCODED),
             "published_at": published_at,
         })
     return items
@@ -163,15 +225,21 @@ def _plain(html: str) -> str:
 
 
 _REGION_RE = re.compile(
-    r"\b(?:" + "|".join(re.escape(t.strip()) for t in LOCATION_TERMS) + r"|rivers)\b"
+    r"\b(?:" + "|".join(re.escape(t.strip()) for t in LOCATION_TERMS) + r")\b"
 )
-_CROSS_RIVER_RE = re.compile(r"\bcross[ -]rivers?\b")
+_CROSS_RIVER_RE = re.compile(r"\bcross[ -]rivers?\b", re.IGNORECASE)
+# The state on its own is only ever written with a capital, and the ordinary word is not: a Lagos story
+# about "drains, canals and rivers" is not about Rivers State. Even with a capital it only counts at the
+# start, where the headline is. Further down it is too often something else: the Guardian's "Rivers" topic
+# tag at the foot of a British article, or a sentence that opens with the word.
+_RIVERS_WORD_RE = re.compile(r"\b(?:Rivers|RIVERS)\b")
+HEADLINE_CHARS = 160
 
 
 def mentions_region(text: str) -> bool:
     """True if the text names Rivers State, Port Harcourt, a Rivers LGA or similar. 'Cross River' does not count."""
-    lowered = _CROSS_RIVER_RE.sub(" ", text.lower())
-    return bool(_REGION_RE.search(lowered))
+    cleaned = _CROSS_RIVER_RE.sub(" ", text)
+    return bool(_REGION_RE.search(cleaned.lower()) or _RIVERS_WORD_RE.search(cleaned[:HEADLINE_CHARS]))
 
 
 def is_relevant(title: str, description: str, require_location: bool) -> bool:
@@ -213,7 +281,12 @@ def _title_key(title: str) -> str:
 
 _gnews_cache: dict[str, Optional[str]] = {}
 _gnews_lock = threading.Lock()
-_gnews_slots = threading.BoundedSemaphore(3)  # be gentle: at most 3 requests to Google at once
+# Google stops answering when these requests come quickly, and then every link in a run fails. So they
+# go one at a time with a pause, and a "too many requests" answer waits and tries again.
+_gnews_slots = threading.BoundedSemaphore(1)
+GNEWS_PAUSE_SECONDS = 1.5
+GNEWS_RETRIES = 3
+GNEWS_BACKOFF_SECONDS = 20
 _GNEWS_ID = re.compile(r"/(?:rss/)?articles/([^?/]+)")
 
 
@@ -238,8 +311,19 @@ def _gnews_request(url: str, data: Optional[bytes] = None, content_type: Optiona
     if content_type:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=data, headers=headers)
-    with _gnews_slots, urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read().decode("utf-8", "replace")
+    with _gnews_slots:
+        for attempt in range(GNEWS_RETRIES):
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    body = resp.read().decode("utf-8", "replace")
+                time.sleep(GNEWS_PAUSE_SECONDS)
+                return body
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or attempt == GNEWS_RETRIES - 1:
+                    raise
+                log.warning("Google News asked us to slow down, waiting %ds", GNEWS_BACKOFF_SECONDS * (attempt + 1))
+                time.sleep(GNEWS_BACKOFF_SECONDS * (attempt + 1))
+    raise RuntimeError("unreachable")
 
 
 def resolve_google_news_url(link: str) -> Optional[str]:
@@ -279,10 +363,11 @@ def resolve_google_news_url(link: str) -> Optional[str]:
             else:
                 log.info("Google News page had no signature (consent page or changed markup)")
         except Exception as exc:
-            log.info("Could not decode Google News link: %s", exc)
+            log.warning("Could not decode Google News link: %s", exc)
 
-    with _gnews_lock:
-        _gnews_cache[article_id] = result
+    if result:
+        with _gnews_lock:
+            _gnews_cache[article_id] = result
     return result
 
 
@@ -311,7 +396,9 @@ def _to_article(c: Candidate) -> ScrapedArticle:
     url = c.feed_url
     full = ""
 
-    if urlparse(c.feed_url).hostname == GOOGLE_NEWS_HOST:
+    if len(c.content) >= MIN_FEED_ARTICLE_CHARS:
+        full = c.content[:6000]             # the feed already gave us the article
+    elif urlparse(c.feed_url).hostname == GOOGLE_NEWS_HOST:
         real = resolve_google_news_url(c.feed_url)
         if real:
             url = real
@@ -336,7 +423,7 @@ def _to_article(c: Candidate) -> ScrapedArticle:
 
 def _google_news_candidates(keyword: str) -> list[Candidate]:
     url = f"https://news.google.com/rss/search?q={quote(keyword)}&hl=en-NG&gl=NG&ceid=NG:en"
-    raw = _fetch_text(url)
+    raw = _fetch_text(url, timeout=FEED_TIMEOUT_SECONDS)
     if not raw:
         return []
 
@@ -351,15 +438,17 @@ def _google_news_candidates(keyword: str) -> list[Candidate]:
 
 
 def _general_feed_candidates(feed_url: str, source: str) -> list[Candidate]:
-    raw = _fetch_text(feed_url)
+    raw = _fetch_text(feed_url, timeout=FEED_TIMEOUT_SECONDS)
     if not raw:
         return []
 
     out: list[Candidate] = []
     for item in _parse_rss(raw)[:ITEMS_PER_GENERAL_FEED]:
         description = _plain(item["description"])
-        if is_relevant(item["title"], description, require_location=True) and is_recent(item["published_at"]):
-            out.append(Candidate(item["title"], item["link"], description, item["published_at"], source))
+        content = _plain(item["content"])
+        # With the whole article to hand, judge the whole article, not just the headline.
+        if is_relevant(item["title"], f"{description} {content}", require_location=True) and is_recent(item["published_at"]):
+            out.append(Candidate(item["title"], item["link"], description, item["published_at"], source, content))
     log.info("%s RSS: %d candidates", source, len(out))
     return out
 
@@ -367,7 +456,7 @@ def _general_feed_candidates(feed_url: str, source: str) -> list[Candidate]:
 def collect_candidates() -> list[Candidate]:
     """Read every feed and return de-duplicated candidates. Downloads no article pages."""
     found: list[Candidate] = []
-    for keyword in KEYWORDS:
+    for keyword in [*KEYWORDS, *place_searches()]:
         found.extend(_google_news_candidates(keyword))
     for feed_url, source in GENERAL_FEEDS:
         found.extend(_general_feed_candidates(feed_url, source))
@@ -405,7 +494,11 @@ def fetch_articles(candidates: list[Candidate]) -> list[ScrapedArticle]:
         unique.append(a)
 
     full = sum(1 for a in unique if a.full_text_fetched)
-    log.info("Fetched %d articles (%d with full text, %d headline only)", len(unique), full, len(unique) - full)
+    undecoded = sum(1 for a in unique if urlparse(a.url).hostname == GOOGLE_NEWS_HOST)
+    log.info(
+        "Fetched %d articles (%d with full text, %d headline only, of which %d links could not be decoded)",
+        len(unique), full, len(unique) - full, undecoded,
+    )
     return unique
 
 

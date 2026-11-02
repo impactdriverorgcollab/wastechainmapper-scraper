@@ -139,3 +139,19 @@ def test_a_citizen_message_does_not_need_to_name_the_region():
     r = rules.extract("", text, PLACES, assume_region=True)                   # a citizen message
     assert r["is_dumping_related"] and r["primary_location"] == "Eliozu"
     assert not rules.extract("", "Good morning, how are you?", PLACES, assume_region=True)["is_dumping_related"]
+
+
+def test_a_place_named_in_passing_gets_no_pin():
+    body = (
+        "The city has become a refuse capital. Heaps of refuse now greet every visitor to the city centre. "
+        "The roads are bad as well. Traffic is slow. Trade has fallen. Prices keep rising. Families are leaving. "
+        "Rents are high. People come in from Choba on their way from Warri, or from Eleme on the way from Uyo."
+    )
+    r = extract("Port Harcourt, the new refuse capital of Nigeria", body)
+    assert r["is_dumping_related"]
+    assert r["primary_location"] is None
+
+
+def test_a_place_beside_the_waste_keeps_its_pin():
+    r = extract("Residents cry out", "Traders are angry in Port Harcourt. Heaps of refuse have blocked the road at Rumuokoro. The smell is bad.")
+    assert r["primary_location"] == "Rumuokoro"

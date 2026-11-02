@@ -39,7 +39,7 @@ class RecordingDB:
             row = ("new-id",)
         elif "SELECT id FROM dump_sites" in sql and self.existing_site:
             row = (self.existing_site,)
-        return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [])
+        return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [], rowcount=1)
 
     def tables(self):
         out = []
@@ -135,6 +135,23 @@ def test_unlocated_dump_is_saved_as_unresolved(monkeypatch):
     assert params["confidence"] == 0.4
 
 
+def test_a_story_with_no_community_counts_towards_the_area_it_names(monkeypatch):
+    article = ScrapedArticle("Heaps of refuse in Port Harcourt", "https://example.com/b", "s",
+                             "Heaps of refuse have blocked drains in Port Harcourt.", None, "test")
+    monkeypatch.setattr(runner, "_extract", lambda db, a: extraction(is_dumping_related=True, primary_location=None))
+    monkeypatch.setattr(runner, "resolve_any", lambda cands, db: (None, None))
+    db, stats = RecordingDB(), RunStats()
+    runner._process_article(db, article, stats)
+    rows = db.ran("INSERT INTO area_mentions")
+    assert [r["lga"] for r in rows] == ["Port Harcourt"] and rows[0]["url"] == "https://example.com/b"
+    assert stats.area_mentions == 1 and not db.ran("INSERT INTO dump_sites")
+
+
+def test_a_story_with_a_pin_is_not_counted_again_by_area(monkeypatch):
+    db, stats, _ = run(monkeypatch, extraction(is_dumping_related=True))
+    assert stats.created_sites == 1 and stats.area_mentions == 0 and not db.ran("INSERT INTO area_mentions")
+
+
 def test_collection_without_a_place_creates_no_flow(monkeypatch):
     db, _, outcome = run(monkeypatch, extraction(is_collection_event=True, primary_location=None), geo=None)
     assert db.tables() == [] and outcome == "collection_without_location"
@@ -194,3 +211,39 @@ def test_publishing_can_be_switched_off(monkeypatch):
     monkeypatch.setattr(runner.settings, "publish_unconfirmed_sites", False)
     db, _, _ = run(monkeypatch, extraction(is_dumping_related=True))
     assert db.tables() == ["reports"] and not db.ran("INSERT INTO dump_sites")
+
+
+def several_places(monkeypatch, mentions, primary="Woji"):
+    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db: GeoResult(4.9, 7.1, "gazetteer_exact", display_name=name, lga="Obio-Akpor", ward="Unknown"))
+    return run(monkeypatch, extraction(is_dumping_related=True, primary_location=primary, location_mentions=mentions))
+
+
+def test_a_story_that_lists_several_places_gets_a_pin_for_each(monkeypatch):
+    db, stats, _ = several_places(monkeypatch, ["Woji", "Choba", "Iwofe"])
+    assert [p["name"] for p in db.ran("INSERT INTO dump_sites")] == ["Woji", "Choba", "Iwofe"]
+    assert stats.created_sites == 3
+
+
+def test_extra_pins_are_unconfirmed_and_the_report_keeps_its_main_link(monkeypatch):
+    db, _, _ = several_places(monkeypatch, ["Woji", "Choba"])
+    assert all("'LOW'" in s for s, _ in db.statements if "INSERT INTO dump_sites" in s)
+    assert len(db.ran("UPDATE reports SET linked_site_id")) == 1
+
+
+def test_a_whole_area_never_gets_a_pin(monkeypatch):
+    db, _, _ = several_places(monkeypatch, ["Woji", "Port Harcourt", "Obio-Akpor"])
+    assert [p["name"] for p in db.ran("INSERT INTO dump_sites")] == ["Woji"]
+
+
+def test_a_place_outside_our_list_gets_no_pin(monkeypatch):
+    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db: None)
+    db, _, _ = run(monkeypatch, extraction(is_dumping_related=True, location_mentions=["Woji", "Nowhere"]))
+    assert [p["name"] for p in db.ran("INSERT INTO dump_sites")] == ["Woji"]
+
+
+def test_extra_places_wait_when_the_main_place_is_not_good_enough_to_pin(monkeypatch):
+    db, _, _ = several_places(monkeypatch, ["Woji", "Choba"])
+    assert db.ran("INSERT INTO dump_sites")
+    monkeypatch.setattr(runner.settings, "publish_unconfirmed_sites", False)
+    db, _, _ = several_places(monkeypatch, ["Woji", "Choba"])
+    assert not db.ran("INSERT INTO dump_sites")

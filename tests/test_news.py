@@ -64,6 +64,16 @@ def test_region_matching():
     assert not news.mentions_region("Cross Rivers State begins clean-up in Calabar")
     assert not news.mentions_region("Garbage truck drives into river in Bristol")
     assert not news.mentions_region("Michigan announces $89 million for Detroit river cleanup")
+    # Seen in live results: Lagos stories that use the ordinary word.
+    assert not news.mentions_region("Lagos warns of flooding as waste fills drains, canals and rivers across the city")
+    assert news.mentions_region("RIVERS: residents protest refuse heaps")
+    # Names shared with places elsewhere.
+    assert not news.mentions_region("From Ikeja to Ogba, Lagos traders report refuse piling up")
+    assert not news.mentions_region("Tai Solarin University students clear refuse")
+    assert news.mentions_region("Refuse in Ogba/Egbema/Ndoni market")
+    assert news.mentions_region("Dump in Tai LGA")
+    # Seen in live results: a British article whose topic tags at the foot of the page include "Rivers".
+    assert not news.mentions_region("Thames Water, I refuse to pay the sewage charge. " + "x " * 200 + "Utilities Rivers Pollution comment")
 
 
 def test_tax_collection_is_not_waste():
@@ -87,6 +97,7 @@ def test_collect_candidates_filters_and_dedupes(monkeypatch):
     feed = _rss()
     monkeypatch.setattr(news, "_fetch_text", lambda url, timeout=20: feed)
     monkeypatch.setattr(news, "KEYWORDS", ["illegal dumping Rivers State"])
+    monkeypatch.setattr(news, "SEARCH_PLACES", ())
     monkeypatch.setattr(news, "GENERAL_FEEDS", ())
     got = news.collect_candidates()
     # The political item has no waste term, the 2024 item is too old, the syndicated copy is dropped.

@@ -89,6 +89,11 @@ def resolve_any(
     return None, None
 
 
+def resolve_in_gazetteer(name: str, db: Session) -> Optional[GeoResult]:
+    """Our own place list only, never a live search. Used wherever a wrong guess would become a pin."""
+    return _gazetteer_exact(name, db, None) or _gazetteer_fuzzy(name, db, None)
+
+
 def resolve_location(
     location_text: str,
     db: Session,

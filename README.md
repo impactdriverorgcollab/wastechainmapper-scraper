@@ -150,6 +150,19 @@ python run_once.py
 unset MAX_ARTICLE_AGE_DAYS
 ```
 
+Stories that name a local government area but no community get no pin. They are counted against the area and show as "News by area" on the map. To count the stories already saved, run this once:
+
+```bash
+python -m app.jobs.backfill_areas
+```
+
+A story that names several places gets one unconfirmed pin for each place on our list. To add pins for the stories already saved, preview first, then apply:
+
+```bash
+python -m app.jobs.backfill_places           # shows what it would do, changes nothing
+python -m app.jobs.backfill_places --apply   # adds the pins
+```
+
 Stories that name only a city are saved without a place and show at the end of the admin review queue, where a reviewer picks the community by hand.
 
 ## Real water points (not news)
