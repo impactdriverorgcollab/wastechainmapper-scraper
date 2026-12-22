@@ -69,7 +69,7 @@ GEO = GeoResult(4.81, 7.04, "gazetteer_exact", display_name="Woji", lga="Obio-Ak
 
 def run(monkeypatch, ex, geo=GEO, existing_site=None):
     monkeypatch.setattr(runner, "_extract", lambda db, article: ex)
-    monkeypatch.setattr(runner, "resolve_any", lambda cands, db: (geo, cands[0]) if geo and cands else (None, None))
+    monkeypatch.setattr(runner, "resolve_any", lambda cands, db, **kw: (geo, cands[0]) if geo and cands else (None, None))
     db, stats = RecordingDB(existing_site=existing_site), RunStats()
     outcome = runner._process_article(db, ARTICLE, stats)
     return db, stats, outcome
@@ -116,7 +116,7 @@ def test_downloaded_story_about_another_place_skips_the_model(monkeypatch):
 def test_headline_only_items_still_go_to_the_model(monkeypatch):
     seen = []
     monkeypatch.setattr(runner, "_extract", lambda db, article: seen.append(article.title) or extraction())
-    monkeypatch.setattr(runner, "resolve_any", lambda cands, db: (None, None))
+    monkeypatch.setattr(runner, "resolve_any", lambda cands, db, **kw: (None, None))
     article = ScrapedArticle("Waste story", "https://example.com/y", "s", "Waste story", None, "test",
                              full_text_fetched=False)
     runner._process_article(RecordingDB(), article, RunStats())
@@ -139,11 +139,11 @@ def test_a_story_with_no_community_counts_towards_the_area_it_names(monkeypatch)
     article = ScrapedArticle("Heaps of refuse in Port Harcourt", "https://example.com/b", "s",
                              "Heaps of refuse have blocked drains in Port Harcourt.", None, "test")
     monkeypatch.setattr(runner, "_extract", lambda db, a: extraction(is_dumping_related=True, primary_location=None))
-    monkeypatch.setattr(runner, "resolve_any", lambda cands, db: (None, None))
+    monkeypatch.setattr(runner, "resolve_any", lambda cands, db, **kw: (None, None))
     db, stats = RecordingDB(), RunStats()
     runner._process_article(db, article, stats)
     rows = db.ran("INSERT INTO area_mentions")
-    assert [r["lga"] for r in rows] == ["Port Harcourt"] and rows[0]["url"] == "https://example.com/b"
+    assert [r["lga"] for r in rows] == ["RI-port-harcourt"] and rows[0]["url"] == "https://example.com/b"
     assert stats.area_mentions == 1 and not db.ran("INSERT INTO dump_sites")
 
 
@@ -214,7 +214,7 @@ def test_publishing_can_be_switched_off(monkeypatch):
 
 
 def several_places(monkeypatch, mentions, primary="Woji"):
-    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db: GeoResult(4.9, 7.1, "gazetteer_exact", display_name=name, lga="Obio-Akpor", ward="Unknown"))
+    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db, state=None: GeoResult(4.9, 7.1, "gazetteer_exact", display_name=name, lga="Obio-Akpor", ward="Unknown"))
     return run(monkeypatch, extraction(is_dumping_related=True, primary_location=primary, location_mentions=mentions))
 
 
@@ -236,7 +236,7 @@ def test_a_whole_area_never_gets_a_pin(monkeypatch):
 
 
 def test_a_place_outside_our_list_gets_no_pin(monkeypatch):
-    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db: None)
+    monkeypatch.setattr(runner, "resolve_in_gazetteer", lambda name, db, state=None: None)
     db, _, _ = run(monkeypatch, extraction(is_dumping_related=True, location_mentions=["Woji", "Nowhere"]))
     assert [p["name"] for p in db.ran("INSERT INTO dump_sites")] == ["Woji"]
 
@@ -247,3 +247,48 @@ def test_extra_places_wait_when_the_main_place_is_not_good_enough_to_pin(monkeyp
     monkeypatch.setattr(runner.settings, "publish_unconfirmed_sites", False)
     db, _, _ = several_places(monkeypatch, ["Woji", "Choba"])
     assert not db.ran("INSERT INTO dump_sites")
+
+
+def test_a_lagos_story_is_looked_up_in_lagos_only(monkeypatch):
+    calls = []
+    def fake(cands, db, **kw):
+        calls.append(kw)
+        return (GeoResult(6.6, 3.35, "gazetteer_exact", display_name=cands[0]), cands[0]) if kw.get("state") == "LA" else (None, None)
+    monkeypatch.setattr(runner, "resolve_any", fake)
+    article = ScrapedArticle("Refuse heaps at Mile 2, Lagos", "https://example.com/l", "s", "LAWMA has not cleared Mile 2.", None, "test")
+    geo, matched, state = runner._locate(None, ["Mile 2"], runner._story_states(article))
+    assert state == "LA" and matched == "Mile 2" and calls == [{"state": "LA"}]
+
+
+def test_the_state_the_model_names_comes_first():
+    article = ScrapedArticle("ABUJA - Refuse heaps in Kano market", "https://example.com/k", "s", "Traders in Kano complain.", None, "test")
+    assert runner._story_states(article, {"state": "KN"})[0] == "KN"
+
+
+def test_a_story_about_another_state_is_never_pinned_inside_a_focus_state(monkeypatch):
+    seen = {}
+    def fake(cands, db, **kw):
+        seen.update(kw)
+        return (None, None)
+    monkeypatch.setattr(runner, "resolve_any", fake)
+    geo, matched, state = runner._locate(None, ["Sabon Gari"], ["KN", "FC"])
+    assert state == "KN" and "state" not in seen and seen["region"] is runner.NIGERIA
+
+
+def test_a_headline_only_story_keeps_the_state_of_its_search():
+    article = ScrapedArticle("Residents groan over refuse", "https://example.com/h", "s", "s", None, "google_news",
+                             full_text_fetched=False, state="FC")
+    assert runner._story_states(article) == ["FC"]
+
+
+def test_an_unplaced_story_keeps_its_state_so_that_state_reviews_it(monkeypatch):
+    db, _, _ = run(monkeypatch, extraction(is_dumping_related=True, primary_location=None), geo=None)
+    params = next(p for s, p in db.statements if "INSERT INTO reports" in s)
+    # ARTICLE is a Port Harcourt story.
+    assert params["state_code"] == "RI"
+
+
+def test_a_placed_story_leaves_the_state_to_its_position(monkeypatch):
+    db, _, _ = run(monkeypatch, extraction(is_dumping_related=True))
+    params = next(p for s, p in db.statements if "INSERT INTO reports" in s)
+    assert params["state_code"] is None

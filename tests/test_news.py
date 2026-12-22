@@ -1,6 +1,7 @@
 import base64
 from datetime import datetime, timedelta, timezone
 
+from app.regions import mentions_state, states_mentioned
 from app.scrapers import news
 
 RSS = """<?xml version="1.0"?><rss><channel>
@@ -56,24 +57,43 @@ def test_general_feeds_also_need_a_rivers_place():
 
 
 def test_region_matching():
-    assert news.mentions_region("Rivers waste management agency begins profiling")
-    assert news.mentions_region("Flooding hits Obio/Akpor communities")
-    assert news.mentions_region("Refuse piles up near Rumuokoro junction")
+    rivers = lambda text: mentions_state(text, "RI")
+    assert rivers("Rivers waste management agency begins profiling")
+    assert rivers("Flooding hits Obio/Akpor communities")
+    assert rivers("Refuse piles up near Rumuokoro junction")
     # Seen in live results: other places that share a word with the region name.
     assert not news.mentions_region("Refuse dump collapses on building in Cross River")
     assert not news.mentions_region("Cross Rivers State begins clean-up in Calabar")
     assert not news.mentions_region("Garbage truck drives into river in Bristol")
     assert not news.mentions_region("Michigan announces $89 million for Detroit river cleanup")
-    # Seen in live results: Lagos stories that use the ordinary word.
-    assert not news.mentions_region("Lagos warns of flooding as waste fills drains, canals and rivers across the city")
-    assert news.mentions_region("RIVERS: residents protest refuse heaps")
+    # Seen in live results: Lagos stories that use the ordinary word are Lagos stories, not Rivers ones.
+    assert states_mentioned("Lagos warns of flooding as waste fills drains, canals and rivers across the city") == ["LA"]
+    assert rivers("RIVERS: residents protest refuse heaps")
     # Names shared with places elsewhere.
-    assert not news.mentions_region("From Ikeja to Ogba, Lagos traders report refuse piling up")
+    assert states_mentioned("From Ikeja to Ogba, Lagos traders report refuse piling up") == ["LA"]
     assert not news.mentions_region("Tai Solarin University students clear refuse")
-    assert news.mentions_region("Refuse in Ogba/Egbema/Ndoni market")
-    assert news.mentions_region("Dump in Tai LGA")
+    assert rivers("Refuse in Ogba/Egbema/Ndoni market")
+    assert rivers("Dump in Tai LGA")
     # Seen in live results: a British article whose topic tags at the foot of the page include "Rivers".
     assert not news.mentions_region("Thames Water, I refuse to pay the sewage charge. " + "x " * 200 + "Utilities Rivers Pollution comment")
+
+
+def test_lagos_and_the_fct_are_recognised():
+    assert states_mentioned("LAWMA clears refuse heaps at Oshodi") == ["LA"]
+    assert states_mentioned("Residents of Kubwa decry heaps of refuse") == ["FC"]
+    assert states_mentioned("AEPB shuts illegal dumpsite in Lugbe, Abuja") == ["FC"]
+    # Names that also mean something else do not place a story on their own.
+    assert not news.mentions_region("Mr Ojo said the refuse was cleared")
+    assert not news.mentions_region("Maryland residents complain about trash")
+    # The state named most comes first.
+    assert states_mentioned("ABUJA - Refuse heaps in Lekki and Ajah worry Lagos residents")[0] == "LA"
+
+
+def test_every_search_belongs_to_one_state():
+    for query, state in news.KEYWORDS + news._place_searches_by_state():
+        assert state in ("RI", "LA", "FC")
+    lagos = [q for q, st in news._place_searches_by_state() if st == "LA"]
+    assert any('"Lekki"' in q for q in lagos) and not any('"Woji"' in q for q in lagos)
 
 
 def test_tax_collection_is_not_waste():
@@ -96,8 +116,8 @@ def test_title_key_matches_syndicated_headlines():
 def test_collect_candidates_filters_and_dedupes(monkeypatch):
     feed = _rss()
     monkeypatch.setattr(news, "_fetch_text", lambda url, timeout=20: feed)
-    monkeypatch.setattr(news, "KEYWORDS", ["illegal dumping Rivers State"])
-    monkeypatch.setattr(news, "SEARCH_PLACES", ())
+    monkeypatch.setattr(news, "KEYWORDS", [("illegal dumping Rivers State", "RI")])
+    monkeypatch.setattr(news, "_place_searches_by_state", lambda: [])
     monkeypatch.setattr(news, "GENERAL_FEEDS", ())
     got = news.collect_candidates()
     # The political item has no waste term, the 2024 item is too old, the syndicated copy is dropped.

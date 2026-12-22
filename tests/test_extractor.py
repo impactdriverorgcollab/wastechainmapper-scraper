@@ -51,3 +51,36 @@ def test_waste_type_mapping():
     assert waste_type_to_enum("Plastic") == "PLASTIC"
     assert waste_type_to_enum("???") == "UNKNOWN"
     assert waste_type_to_enum(None) == "UNKNOWN"
+
+
+def _fake_client(monkeypatch, response, seen=None):
+    def create(**kwargs):
+        if seen is not None:
+            seen.update(kwargs)
+        return response
+    monkeypatch.setattr(extractor, "get_client", lambda: SimpleNamespace(messages=SimpleNamespace(create=create)))
+
+
+def test_thinking_blocks_before_the_answer_are_skipped(monkeypatch):
+    answer = '{"is_dumping_related": true, "primary_location": "Rumuokoro", "waste_type": "plastic", "confidence": 0.8}'
+    response = SimpleNamespace(stop_reason="end_turn", content=[
+        SimpleNamespace(type="thinking", thinking="", signature="sig"),
+        SimpleNamespace(type="text", text=answer),
+    ])
+    seen: dict = {}
+    _fake_client(monkeypatch, response, seen)
+    result = extractor.extract_from_text("Refuse piles up at Rumuokoro market")
+    assert result is not None and result["is_dumping_related"] and result["primary_location"] == "Rumuokoro"
+    assert seen["model"] == "claude-haiku-5-5"
+    assert seen["extra_body"] == {"output_config": {"effort": "medium"}}
+    assert "temperature" not in seen and seen["max_tokens"] >= 2000
+
+
+def test_a_declined_article_is_recorded_as_not_relevant(monkeypatch):
+    _fake_client(monkeypatch, SimpleNamespace(stop_reason="refusal", content=[]))
+    result = extractor.extract_from_text("some text")
+    assert result is not None
+    assert not result["is_dumping_related"] and not result["is_collection_event"]
+    # Each call gets its own copy, so a caller changing it cannot change the next one.
+    result["summary"] = "changed"
+    assert extractor.DECLINED["summary"] == ""

@@ -23,9 +23,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import SessionLocal, ensure_schema
-from app.geocoding.resolver import GeoResult, place_index, resolve_any, resolve_in_gazetteer
+from app.geocoding.resolver import NIGERIA, GeoResult, place_index, resolve_any, resolve_in_gazetteer
 from app.nlp import rules
 from app.nlp.extractor import ExtractionResult, extract_from_text, waste_type_to_enum
+from app.regions import BY_CODE, state_code, states_mentioned
 from app.scrapers.news import ScrapedArticle, collect_candidates, fetch_articles, mentions_region
 
 log = logging.getLogger(__name__)
@@ -173,8 +174,13 @@ def _insert_report(
     geo: Optional[GeoResult],
     confidence: float,
     waste_type: str,
+    state: Optional[str] = None,
 ) -> str:
-    """Saves the report and returns its id."""
+    """
+    Saves the report and returns its id. state is the state the story is about. It matters most when the
+    story could not be placed: it sends the report to that state's reviewers. With a position, the API
+    sets the state and LGA from the position.
+    """
     raw_text = f"{article.title}\n\n{article.full_text}"[:10000]
     row = db.execute(text("""
         INSERT INTO reports (
@@ -182,7 +188,7 @@ def _insert_report(
             extracted_location_text, extracted_waste_type,
             extracted_severity, extracted_urgency,
             geocode_status, geocoded_latitude, geocoded_longitude, geocode_source,
-            confidence_score, verification_status,
+            confidence_score, verification_status, state_code,
             published_at, scraped_at, created_at, updated_at
         ) VALUES (
             gen_random_uuid(),
@@ -191,7 +197,7 @@ def _insert_report(
             :severity, :urgency,
             CAST(:geocode_status AS "GeocodeStatus"),
             :lat, :lng, :geocode_source,
-            :confidence, 'UNVERIFIED',
+            :confidence, 'UNVERIFIED', :state_code,
             :published_at, NOW(), NOW(), NOW()
         )
         RETURNING id
@@ -207,6 +213,7 @@ def _insert_report(
         "lng": geo.longitude if geo else None,
         "geocode_source": geo.source if geo else None,
         "confidence": confidence,
+        "state_code": None if geo else state_code(state),
         "published_at": article.published_at,
     }).fetchone()
     return str(row[0])
@@ -286,6 +293,7 @@ def _publish_unconfirmed_site(
 
 def _publish_other_places(
     db: Session, report_id: str, article, places: list[str], skip: Optional[str], waste_type: str, stats: "RunStats",
+    state: Optional[str] = None,
 ) -> None:
     """
     A story that lists several places gets a pin for each, each one unconfirmed. Only places in our own
@@ -294,7 +302,7 @@ def _publish_other_places(
     for place in places:
         if place == skip or rules.is_whole_area(place):
             continue
-        geo = resolve_in_gazetteer(place, db)
+        geo = resolve_in_gazetteer(place, db, state)
         if geo is None:
             continue
         if _publish_unconfirmed_site(db, report_id, article, geo, waste_type, main_place=False) == "created":
@@ -322,12 +330,63 @@ def _record_area_mentions(db: Session, report_id: Optional[str], title: str, url
 
 # ── One article ───────────────────────────────────────────────────────────────
 
+def _story_states(article: ScrapedArticle, extraction: Optional[ExtractionResult] = None) -> list[str]:
+    """
+    The states a story is about, most likely first: the state the model names, then the focus states
+    the text names (most often first), then the state whose search found it. A state outside the focus
+    states can only come from the model, for example a Kano story with an Abuja dateline.
+    """
+    found = states_mentioned(f"{article.title} {article.full_text}")
+    named = extraction.get("state") if extraction else None
+    ordered = [named, *found, article.state]
+    return list(dict.fromkeys(s for s in ordered if s))
+
+
+def _places_of(db: Session, states: list[str]) -> dict[str, str]:
+    """The gazetteer names of the focus states a story names, or every name when it names none."""
+    focus = [s for s in states if s in BY_CODE]
+    if not focus:
+        return place_index(db)
+    merged: dict[str, str] = {}
+    for state in focus:
+        merged.update(place_index(db, state))
+    return merged
+
+
 def _extract(db: Session, article: ScrapedArticle) -> Optional[ExtractionResult]:
     """Read one article with the configured extractor. None means "try again later"."""
     if settings.extractor == "claude":
         return extract_from_text(f"{article.title}\n\n{article.full_text}")
     # Rules never fail, so they never ask for a retry.
-    return rules.extract(article.title, article.full_text, place_index(db), full_text=article.full_text_fetched)
+    places = _places_of(db, _story_states(article))
+    return rules.extract(article.title, article.full_text, places, full_text=article.full_text_fetched)
+
+
+def _areas_of(article: ScrapedArticle, states: list[str]) -> list[str]:
+    """LGA codes the story names, in the focus states it is about. None for a story about another state."""
+    focus = [s for s in states if s in BY_CODE]
+    if states and not focus:
+        return []
+    return rules.find_areas(article.title, article.full_text, focus)
+
+
+def _locate(db: Session, candidates: list[str], states: list[str]) -> tuple[Optional[GeoResult], Optional[str], Optional[str]]:
+    """
+    Finds the first candidate place inside the story's state, trying each state in turn.
+    Returns (position, the name that matched, the state it was found in).
+    """
+    if not candidates:
+        return None, None, (states[0] if states else None)
+    if states and states[0] not in BY_CODE:
+        # The story is about a state we do not cover yet. Search all of Nigeria, so a pin never lands
+        # in a focus state by a shared name.
+        geo, matched = resolve_any(candidates, db, region=NIGERIA)
+        return geo, matched, states[0]
+    for state in [s for s in states if s in BY_CODE]:
+        geo, matched = resolve_any(candidates, db, state=state)
+        if geo:
+            return geo, matched, state
+    return None, None, (states[0] if states else None)
 
 
 def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> Optional[str]:
@@ -335,9 +394,9 @@ def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> O
     Returns the outcome to remember for this article, or None when it should be retried
     on the next run (the language model was unreachable). Writes are left uncommitted for the caller.
     """
-    # Free local check before paying for a model call: a downloaded story that never names
-    # Rivers State, Port Harcourt or a Rivers community is about somewhere else (Bristol,
-    # Cross River, Michigan all came back from the keyword searches).
+    # Free local check before paying for a model call: a downloaded story that never names Rivers,
+    # Lagos, the FCT or a place in them is about somewhere else (Bristol, Cross River and Michigan
+    # all came back from the keyword searches).
     # Headline-only items are left to the model, since their text is too short to judge.
     if article.full_text_fetched and not mentions_region(f"{article.title} {article.full_text}"):
         stats.not_relevant += 1
@@ -357,7 +416,8 @@ def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> O
 
     primary = extraction["primary_location"]
     candidates = [p for p in [primary, *extraction["location_mentions"]] if p]
-    geo, matched = resolve_any(candidates, db) if candidates else (None, None)
+    states = _story_states(article, extraction)
+    geo, matched, state = _locate(db, candidates, states)
 
     waste_type = waste_type_to_enum(extraction["waste_type"])
     outcomes: list[str] = []
@@ -376,7 +436,7 @@ def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> O
             full_text=article.full_text_fetched,
             primary_place=(matched == primary),
         )
-        report_id = _insert_report(db, article, extraction, geo, confidence, waste_type)
+        report_id = _insert_report(db, article, extraction, geo, confidence, waste_type, state)
         stats.created_reports += 1
 
         # Put it on the map as an unconfirmed site, but only when the place is certain enough that a
@@ -392,12 +452,12 @@ def _process_article(db: Session, article: ScrapedArticle, stats: RunStats) -> O
                 stats.created_sites += 1
             else:
                 stats.linked_sites += 1
-            _publish_other_places(db, report_id, article, extraction["location_mentions"], matched, waste_type, stats)
+            _publish_other_places(db, report_id, article, extraction["location_mentions"], matched, waste_type, stats, state)
         else:
             # No pin. The story still counts towards the area it names.
             stats.area_mentions += _record_area_mentions(
                 db, report_id, article.title, article.url, article.source, article.published_at,
-                rules.find_areas(article.title, article.full_text),
+                _areas_of(article, states),
             )
         outcomes.append("report")
 

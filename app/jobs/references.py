@@ -23,7 +23,8 @@ from sqlalchemy import text
 from app.database import SessionLocal
 from app.geocoding.resolver import place_index
 from app.nlp import rules
-from app.scrapers.news import HEADERS, _parse_rss, _plain, mentions_region
+from app.regions import mentions_state
+from app.scrapers.news import HEADERS, _parse_rss, _plain
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ def research_from_openalex(payload: dict, index: dict[str, str]) -> list[dict]:
         if not title:
             continue
         body = _abstract(w.get("abstract_inverted_index"))
-        if not mentions_region(f"{title} {body}"):
+        if not mentions_state(f"{title} {body}", "RI"):
             continue
         url = w.get("doi") or (w.get("primary_location") or {}).get("landing_page_url") or w.get("id")
         if not url:
@@ -94,7 +95,7 @@ def notices_from_rss(xml_text: str) -> list[dict]:
         title = item["title"].strip()
         description = _plain(item["description"])
         blob = f"{title} {description}"
-        if not (mentions_region(blob) and WASTE_WORDS.search(blob) and NOTICE_WORDS.search(blob)):
+        if not (mentions_state(blob, "RI") and WASTE_WORDS.search(blob) and NOTICE_WORDS.search(blob)):
             continue
         published: Optional[datetime] = item["published_at"]
         out.append({
@@ -121,7 +122,8 @@ def run() -> dict:
     db = SessionLocal()
     found = {"research": 0, "notices": 0, "saved": 0}
     try:
-        index = place_index(db)
+        # Rivers places only: the research and notices this job reads are about Rivers.
+        index = place_index(db, "RI")
         rows: list[dict] = []
         with httpx.Client(timeout=30, headers=HEADERS, follow_redirects=True) as client:
             for query in RESEARCH_SEARCHES:

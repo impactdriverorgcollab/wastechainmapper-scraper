@@ -13,9 +13,11 @@ class Settings(BaseSettings):
 
     # Only used when extractor is "claude".
     anthropic_api_key: str = ""
-    # Model used for classification and extraction. Any current Claude model works,
-    # a small fast one is enough for this task.
-    anthropic_model: str = "claude-haiku-4-5-20251001"
+    # Model used for classification and extraction. Claude Haiku 5.5 is the small, fast model this
+    # task needs, at about a tenth of the cost of Haiku 4.5.
+    anthropic_model: str = "claude-haiku-5-5"
+    # How much the model thinks before answering: low, medium or high. Medium is Haiku 5.5's default.
+    anthropic_effort: Literal["low", "medium", "high"] = "medium"
 
     # Located dumping reports go on the map as UNCONFIRMED sites (tier LOW) until a reviewer checks them.
     # Only places matched in our own gazetteer qualify, never a live-search guess, and only above this confidence.

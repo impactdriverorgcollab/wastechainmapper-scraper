@@ -22,20 +22,14 @@ from typing import Optional
 from app import waste_terms as wt
 from app.geocoding.resolver import normalise
 from app.nlp.extractor import ExtractionResult
+from app.regions import FOCUS_STATES
 from app.scrapers.news import mentions_region
 
 MAX_CONFIDENCE = 0.75
 
-# Names of whole areas. A story naming only these is located coarsely, so a specific community
-# in the same story is always preferred.
-_COARSE = {
-    normalise(n) for n in (
-        "Port Harcourt", "Rivers State", "Rivers", "Niger Delta", "Obio-Akpor", "Obio Akpor", "Eleme", "Ikwerre",
-        "Emohua", "Etche", "Gokana", "Khana", "Okrika", "Oyigbo", "Bonny", "Degema", "Andoni", "Tai", "Omuma",
-        "Ahoada East", "Ahoada West", "Abua/Odual", "Akuku-Toru", "Asari-Toru", "Ogba/Egbema/Ndoni", "Ogu/Bolo",
-        "Opobo/Nkoro",
-    )
-}
+# Names of whole areas: each focus state, its capital and its LGAs (app/regions.py). A story naming
+# only these is located coarsely, so a specific community in the same story is always preferred.
+_COARSE = {normalise(n) for state in FOCUS_STATES for n in state.coarse}
 _MIN_NAME_LENGTH = 4
 
 
@@ -94,33 +88,25 @@ def near_the_evidence(title: str, text: str, evidence: list[str], places: list[s
     return [p for p in places if named(p)]
 
 
-# The 23 local government areas, and the ways the news writes them. normalise() has already turned
-# "Obio/Akpor" and "Obio-Akpor" into the same text. "Tai" is left out of the plain names because it
-# is also a common word and surname, so it only counts as "Tai LGA" or "Tai Local Government".
-_AREAS = {
-    normalise(written): lga for written, lga in (
-        ("Abua/Odual", "Abua/Odual"), ("Ahoada East", "Ahoada East"), ("Ahoada West", "Ahoada West"),
-        ("Akuku-Toru", "Akuku-Toru"), ("Andoni", "Andoni"), ("Asari-Toru", "Asari-Toru"), ("Bonny", "Bonny"),
-        ("Degema", "Degema"), ("Eleme", "Eleme"), ("Emohua", "Emohua"), ("Emuoha", "Emohua"), ("Etche", "Etche"),
-        ("Gokana", "Gokana"), ("Ikwerre", "Ikwerre"), ("Khana", "Khana"), ("Obio-Akpor", "Obio-Akpor"),
-        ("Obio Akpor", "Obio-Akpor"), ("Ogba/Egbema/Ndoni", "Ogba/Egbema/Ndoni"), ("ONELGA", "Ogba/Egbema/Ndoni"),
-        ("Ogu/Bolo", "Ogu/Bolo"), ("Okrika", "Okrika"), ("Omuma", "Omuma"), ("Omumma", "Omuma"),
-        ("Opobo/Nkoro", "Opobo/Nkoro"), ("Oyigbo", "Oyigbo"), ("Port Harcourt", "Port Harcourt"),
-        ("Portharcourt", "Port Harcourt"), ("Tai LGA", "Tai"), ("Tai Local Government", "Tai"),
-    )
-}
+# Each focus state's LGAs, and the ways the news writes them, mapped to the LGA code (RI-obio-akpor).
+# normalise() has already turned "Obio/Akpor" and "Obio-Akpor" into the same text. Names that are also
+# common words or surnames ("Tai", "Ojo") only count with "LGA" or "Local Government" after them.
+_AREAS_BY_STATE = {state.code: {normalise(written): code for written, code in state.lgas} for state in FOCUS_STATES}
+_AREAS = {key: code for areas in _AREAS_BY_STATE.values() for key, code in areas.items()}
 MAX_AREAS_PER_STORY = 3
 
 
-def find_areas(title: str, body: str) -> list[str]:
+def find_areas(title: str, body: str, states: Optional[list[str]] = None) -> list[str]:
     """
-    The local government areas a story names, headline first. For a story with no community named,
-    this is as exact as the place can honestly get, so it is counted against the area and gets no pin.
-    "Ikwerre Road" is a street in Port Harcourt, not the Ikwerre area, so a name followed by a street word is skipped.
+    The LGA codes of the local government areas a story names, headline first. For a story with no
+    community named, this is as exact as the place can honestly get, so it is counted against the area
+    and gets no pin. "Ikwerre Road" is a street in Port Harcourt, not the Ikwerre area, so a name
+    followed by a street word is skipped. With states, only those states' areas count.
     """
     text = f" {normalise(title)} . {normalise(body)} "
+    areas = _AREAS if not states else {k: v for st in states if st in _AREAS_BY_STATE for k, v in _AREAS_BY_STATE[st].items()}
     found: list[tuple[int, str]] = []
-    for key, lga in _AREAS.items():
+    for key, lga in areas.items():
         for match in re.finditer(rf" {re.escape(key)}(?= )", text):
             following = text[match.end():].split(maxsplit=1)
             if following and following[0] in ("road", "street", "expressway", "junction", "roundabout", "bypass"):
@@ -150,8 +136,8 @@ def extract(
     assume_region: bool = False,
 ) -> ExtractionResult:
     """
-    assume_region skips the "is this about Rivers State" check. Use it for sources that are already
-    local, such as a citizen's message to a Rivers State reporting line.
+    assume_region skips the "is this about one of the focus states" check. Use it for sources that are
+    already local, such as a citizen's message to the reporting line.
     """
     text = f"{title}\n{body}"
     in_region = assume_region or mentions_region(text)
@@ -167,7 +153,7 @@ def extract(
         return {
             "is_dumping_related": False, "is_collection_event": False, "location_mentions": [],
             "primary_location": None, "waste_type": "unknown", "severity": "unknown", "urgency": "unknown",
-            "estimated_tonnage": None, "confidence": 0.0, "summary": title[:300],
+            "estimated_tonnage": None, "confidence": 0.0, "summary": title[:300], "state": None,
         }
 
     primary = places[0] if places else None
@@ -199,4 +185,5 @@ def extract(
         "estimated_tonnage": wt.tonnage(text),
         "confidence": confidence,
         "summary": summary,
+        "state": None,          # the runner decides the state from the places the story names
     }

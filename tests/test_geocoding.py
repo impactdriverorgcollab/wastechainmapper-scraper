@@ -64,7 +64,7 @@ def test_result_carries_lga_and_ward():
 
 
 def test_gazetteer_beats_nominatim(monkeypatch):
-    def fail(name):
+    def fail(name, region=None):
         raise AssertionError("Nominatim should not be called when the gazetteer matches")
 
     monkeypatch.setattr(resolver, "_nominatim", fail)
@@ -75,9 +75,48 @@ def test_gazetteer_beats_nominatim(monkeypatch):
 
 def test_nominatim_is_tried_only_after_every_gazetteer_candidate(monkeypatch):
     calls = []
-    monkeypatch.setattr(resolver, "_gazetteer_exact", lambda name, db, lga: None)
+    monkeypatch.setattr(resolver, "_gazetteer_exact", lambda name, db, lga, scope=None: None)
     monkeypatch.setattr(resolver, "_gazetteer_fuzzy",
-                        lambda name, db, lga: SimpleNamespace(source="gazetteer_fuzzy") if name == "Second" else None)
-    monkeypatch.setattr(resolver, "_nominatim", lambda name: calls.append(name))
+                        lambda name, db, lga, scope=None: SimpleNamespace(source="gazetteer_fuzzy") if name == "Second" else None)
+    monkeypatch.setattr(resolver, "_nominatim", lambda name, region=None: calls.append(name))
     result, matched = resolver.resolve_any(["First", "Second"], None)
     assert matched == "Second" and calls == []
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.data
+
+
+def test_live_search_keeps_results_inside_the_chosen_region(monkeypatch):
+    # Kano is a real place, but not one the Rivers State news collector should pin.
+    sent = []
+
+    def fake_get(url, params, headers, timeout):
+        sent.append(params)
+        return FakeResponse([{"lat": "12.0022", "lon": "8.5920", "display_name": "Kano"}])
+
+    monkeypatch.setattr(resolver.httpx, "get", fake_get)
+    monkeypatch.setattr(resolver, "_last_nominatim_call", 0.0)
+    resolver._nominatim_cache.clear()
+
+    assert resolver._nominatim("Sabon Gari") is None
+    assert sent[-1]["q"] == "Sabon Gari, Rivers State, Nigeria"
+
+    got = resolver._nominatim("Sabon Gari", resolver.NIGERIA)
+    assert got and (got.latitude, got.longitude) == (12.0022, 8.592)
+    assert sent[-1]["q"] == "Sabon Gari, Nigeria"
+
+
+def test_live_search_refuses_places_outside_nigeria(monkeypatch):
+    monkeypatch.setattr(resolver.httpx, "get",
+                        lambda url, params, headers, timeout: FakeResponse([{"lat": "6.37", "lon": "2.39"}]))  # Cotonou
+    monkeypatch.setattr(resolver, "_last_nominatim_call", 0.0)
+    resolver._nominatim_cache.clear()
+    assert resolver._nominatim("Cotonou", resolver.NIGERIA) is None

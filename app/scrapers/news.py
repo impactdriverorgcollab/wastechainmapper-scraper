@@ -37,6 +37,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.config import settings
+from app.regions import FOCUS_STATES, states_mentioned
 from app.waste_terms import is_waste_story, mentions_material
 
 log = logging.getLogger(__name__)
@@ -44,45 +45,29 @@ log = logging.getLogger(__name__)
 # Google News searches. Each one names a specific kind of event (dumping, a refuse heap, an
 # evacuation) together with a place, because a broad word such as "waste" or "pollution" brings
 # back gas flaring, oil spills, floods and stories from other countries. Quotes and OR work in
-# Google News search.
-KEYWORDS = [
-    '"illegal dumping" "Port Harcourt"',
-    '"illegal dumping" "Rivers State"',
-    '"refuse" "Port Harcourt" heap OR dump OR uncollected',
-    '"dumpsite" "Rivers State"',
-    '"refuse dump" "Obio/Akpor"',
-    'RIWAMA refuse evacuation',
-    '"heaps of refuse" OR "heaps of garbage" OR "mountain of refuse" Rivers',
-    '"uncollected refuse" OR "uncollected garbage" Port Harcourt',
-    '"refuse" Eleme OR Oyigbo OR Ikwerre OR Etche OR Okrika dump',
-    '"waste evacuation" OR "refuse evacuation" Rivers',
-    '"Rivers State Waste Management Agency"',
-    'RIWAMA dumpsite OR refuse OR waste',
-    '"blocked drains" OR "blocked drainage" "Port Harcourt"',
-    'flood refuse drains "Port Harcourt"',
-    '"Port Harcourt" residents refuse stench',
-]
+# Google News search. Each state's searches are in app/regions.py.
+KEYWORDS = [(q, s.code) for s in FOCUS_STATES for q in s.keywords]
 
 # Places news stories actually name, searched in small groups. A search for a community finds the
-# local story that a search for "Port Harcourt" misses. Each group stays short: Google News drops
-# results when a query grows long.
-SEARCH_PLACES = (
-    "Rumuola", "Rumuokoro", "Rumuokwuta", "Rumuigbo", "Rumuodara", "Rumuibekwe",
-    "Rumuomasi", "Rumuogba", "Rumueme", "Rukpokwu", "Rumuolumeni", "Rumuodomaya",
-    "Diobu", "Mile 1", "Mile 2", "Mile 3", "Mile 4", "Borokiri", "D-Line",
-    "Trans Amadi", "Woji", "Elelenwo", "Eliozu", "Elekahia", "Oroworukwo",
-    "Choba", "Aluu", "Alakahia", "Ozuoba", "Iwofe", "Nkpolu",
-    "Oyigbo", "Eleme", "Onne", "Ogbogoro", "Igwuruta", "Abuloma",
-    "Okrika", "Bori", "Ahoada", "Omoku", "Buguma", "Bonny",
-    "Opobo", "Isiokpo", "Omagwa", "Etche", "Degema", "Abonnema",
-)
+# local story that a search for the city misses. Each group stays short: Google News drops
+# results when a query grows long. Groups never mix states, so each result knows its state.
+SEARCH_PLACES = tuple(p for s in FOCUS_STATES for p in s.search_places)
 PLACES_PER_SEARCH = 6
 
 
 def place_searches() -> list[str]:
     """One search per small group of places, for example: refuse OR dumpsite ("Woji" OR "Choba")."""
-    groups = [SEARCH_PLACES[i:i + PLACES_PER_SEARCH] for i in range(0, len(SEARCH_PLACES), PLACES_PER_SEARCH)]
-    return ['refuse OR dumpsite OR garbage OR "blocked drain" (' + " OR ".join(f'"{p}"' for p in g) + ")" for g in groups]
+    return [query for query, _ in _place_searches_by_state()]
+
+
+def _place_searches_by_state() -> list[tuple[str, str]]:
+    out = []
+    for state in FOCUS_STATES:
+        places = state.search_places
+        for i in range(0, len(places), PLACES_PER_SEARCH):
+            group = places[i:i + PLACES_PER_SEARCH]
+            out.append(('refuse OR dumpsite OR garbage OR "blocked drain" (' + " OR ".join(f'"{p}"' for p in group) + ")", state.code))
+    return out
 
 
 ITEMS_PER_KEYWORD = 30
@@ -92,28 +77,16 @@ ITEMS_PER_GENERAL_FEED = 50
 # refuse being dumped, piling up, blocking drains, or being cleared. The bare words "waste",
 # "pollution", "flood" or "oil spill" are not enough on their own.
 
-# National feeds carry stories from all over Nigeria, so they must also mention the region.
-# Google News searches already contain the place in the query and skip this check.
-# Names shared with places elsewhere stay out: Ogba is also a district of Lagos, and Tai is a surname
-# and part of a university name in Ogun State. They count only in the full forms below.
-LOCATION_TERMS = (
-    "rivers state", "port harcourt", "niger delta", "obio", "akpor", "eleme", "ikwerre", "emohua",
-    "ahoada", "ogba/egbema", "ogba egbema", "ogba-egbema", "onelga", "egbema", "ndoni", "khana", "gokana", "etche", "okrika", "degema",
-    "asari-toru", "abua", "odual", "andoni", "opobo", "bonny", "akuku", "oyigbo", "omuma",
-    "tai lga", "tai local government", "ogu/bolo", "ogoni", "riwama", "rumuokoro", "diobu", "trans amadi", "trans-amadi",
-)
+# National feeds carry stories from all over Nigeria, so they must also name one of the focus
+# states (app/regions.py). Google News searches already contain the place in the query and skip this check.
 
 # Publishers' own RSS feeds, which they offer for this kind of use. Guardian, The Nation and
 # Independent refuse automated readers even on their feeds, so they are not listed. National feeds
 # only hold the latest items, so they catch stories as they appear rather than looking back.
-GENERAL_FEEDS = (
+NATIONAL_FEEDS = (
     ("https://www.vanguardngr.com/feed/", "vanguardngr.com"),
     ("https://punchng.com/feed/", "punchng.com"),
-    ("https://www.thetidenewsonline.com/feed/", "thetidenewsonline.com"),   # the Rivers State paper
-    ("https://www.nigerdeltatoday.com/feed/", "nigerdeltatoday.com"),
     ("https://www.environewsnigeria.com/feed/", "environewsnigeria.com"),
-    ("https://www.environewsnigeria.com/?s=rivers&feed=rss2", "environewsnigeria.com"),
-    ("https://www.environewsnigeria.com/?s=port+harcourt&feed=rss2", "environewsnigeria.com"),
     ("https://www.arise.tv/feed/", "arise.tv"),
     ("https://www.channelstv.com/feed/", "channelstv.com"),
     ("https://www.tvcnews.tv/feed/", "tvcnews.tv"),
@@ -126,6 +99,8 @@ GENERAL_FEEDS = (
     ("https://saharareporters.com/rss.xml", "saharareporters.com"),
     ("https://businessday.ng/feed/", "businessday.ng"),
 )
+# Every feed once, national first, then each state's own papers and searches.
+GENERAL_FEEDS = tuple(dict.fromkeys([*NATIONAL_FEEDS, *(f for s in FOCUS_STATES for f in s.feeds)]))
 
 # Some feeds are slow to answer, and the Rivers paper is one of them.
 FEED_TIMEOUT_SECONDS = 30
@@ -153,6 +128,7 @@ class Candidate:
     published_at: Optional[datetime]
     source: str
     content: str = ""              # the whole article, when the feed carries it
+    state: Optional[str] = None    # the focus state whose search found it, when a search did
 
 
 @dataclass
@@ -165,6 +141,7 @@ class ScrapedArticle:
     source: str
     feed_url: str = ""             # the URL as it appeared in the feed (used for de-duplication)
     full_text_fetched: bool = True  # False when only the headline and summary are available
+    state: Optional[str] = None     # the focus state whose search found it, when a search did
 
     def __post_init__(self):
         if not self.feed_url:
@@ -224,22 +201,9 @@ def _plain(html: str) -> str:
     return BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
 
 
-_REGION_RE = re.compile(
-    r"\b(?:" + "|".join(re.escape(t.strip()) for t in LOCATION_TERMS) + r")\b"
-)
-_CROSS_RIVER_RE = re.compile(r"\bcross[ -]rivers?\b", re.IGNORECASE)
-# The state on its own is only ever written with a capital, and the ordinary word is not: a Lagos story
-# about "drains, canals and rivers" is not about Rivers State. Even with a capital it only counts at the
-# start, where the headline is. Further down it is too often something else: the Guardian's "Rivers" topic
-# tag at the foot of a British article, or a sentence that opens with the word.
-_RIVERS_WORD_RE = re.compile(r"\b(?:Rivers|RIVERS)\b")
-HEADLINE_CHARS = 160
-
-
 def mentions_region(text: str) -> bool:
-    """True if the text names Rivers State, Port Harcourt, a Rivers LGA or similar. 'Cross River' does not count."""
-    cleaned = _CROSS_RIVER_RE.sub(" ", text)
-    return bool(_REGION_RE.search(cleaned.lower()) or _RIVERS_WORD_RE.search(cleaned[:HEADLINE_CHARS]))
+    """True if the text names one of the focus states or a place in one. 'Cross River' does not count as Rivers."""
+    return bool(states_mentioned(text))
 
 
 def is_relevant(title: str, description: str, require_location: bool) -> bool:
@@ -416,12 +380,13 @@ def _to_article(c: Candidate) -> ScrapedArticle:
         source=c.source,
         feed_url=c.feed_url,
         full_text_fetched=bool(full),
+        state=c.state,
     )
 
 
 # ── Collection ────────────────────────────────────────────────────────────────
 
-def _google_news_candidates(keyword: str) -> list[Candidate]:
+def _google_news_candidates(keyword: str, state: Optional[str] = None) -> list[Candidate]:
     url = f"https://news.google.com/rss/search?q={quote(keyword)}&hl=en-NG&gl=NG&ceid=NG:en"
     raw = _fetch_text(url, timeout=FEED_TIMEOUT_SECONDS)
     if not raw:
@@ -432,7 +397,7 @@ def _google_news_candidates(keyword: str) -> list[Candidate]:
         description = _plain(item["description"])
         # The place is already in the search query, so only the waste terms are required.
         if is_relevant(item["title"], description, require_location=False) and is_recent(item["published_at"]):
-            out.append(Candidate(item["title"], item["link"], description, item["published_at"], "google_news"))
+            out.append(Candidate(item["title"], item["link"], description, item["published_at"], "google_news", state=state))
     log.info("Google News RSS: %d candidates for '%s'", len(out), keyword)
     return out
 
@@ -456,8 +421,8 @@ def _general_feed_candidates(feed_url: str, source: str) -> list[Candidate]:
 def collect_candidates() -> list[Candidate]:
     """Read every feed and return de-duplicated candidates. Downloads no article pages."""
     found: list[Candidate] = []
-    for keyword in [*KEYWORDS, *place_searches()]:
-        found.extend(_google_news_candidates(keyword))
+    for keyword, state in [*KEYWORDS, *_place_searches_by_state()]:
+        found.extend(_google_news_candidates(keyword, state))
     for feed_url, source in GENERAL_FEEDS:
         found.extend(_general_feed_candidates(feed_url, source))
 

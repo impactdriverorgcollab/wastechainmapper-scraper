@@ -50,9 +50,9 @@ def saved(raw_text=STORY, linked=None, removed=()):
 def backfill(monkeypatch):
     def run(rows, apply=True, existing_site=None):
         db = SavedReportsDB(rows, existing_site)
-        geo = lambda name, db: GeoResult(4.9, 7.1, "gazetteer_exact", display_name=name, lga="Obio-Akpor", ward="Unknown")
+        geo = lambda name, db, state=None: GeoResult(4.9, 7.1, "gazetteer_exact", display_name=name, lga="Obio-Akpor", ward="Unknown")
         monkeypatch.setattr(backfill_places, "SessionLocal", lambda: db)
-        monkeypatch.setattr(backfill_places, "place_index", lambda db: PLACES)
+        monkeypatch.setattr(backfill_places, "place_index", lambda db, state=None: PLACES)
         monkeypatch.setattr(backfill_places, "resolve_in_gazetteer", geo)
         monkeypatch.setattr(runner, "resolve_in_gazetteer", geo)
         backfill_places.main(apply)

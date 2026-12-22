@@ -21,7 +21,7 @@ from app.geocoding.resolver import normalise, place_index, resolve_in_gazetteer
 from app.jobs.runner import GEOCODE_STATUS, RunStats, _publish_other_places, _publish_unconfirmed_site, compute_confidence
 from app.nlp import rules
 from app.nlp.extractor import waste_type_to_enum
-from app.scrapers.news import mentions_region
+from app.regions import states_mentioned
 
 
 def _give_report_its_place(db, report_id: str, place: str, geo) -> None:
@@ -36,7 +36,7 @@ def _give_report_its_place(db, report_id: str, place: str, geo) -> None:
            "lat": geo.latitude, "lng": geo.longitude, "source": geo.source})
 
 
-def _add_pins(db, row, places: list[str], first_geo, waste_type: str, stats: RunStats) -> None:
+def _add_pins(db, row, places: list[str], first_geo, waste_type: str, stats: RunStats, state=None) -> None:
     report_id = str(row.id)
     article = SimpleNamespace(published_at=row.published_at)
     if row.linked_site_id is None:
@@ -46,14 +46,14 @@ def _add_pins(db, row, places: list[str], first_geo, waste_type: str, stats: Run
             stats.linked_sites += 1
         _give_report_its_place(db, report_id, places[0], first_geo)
         places = places[1:]
-    _publish_other_places(db, report_id, article, places, None, waste_type, stats)
+    _publish_other_places(db, report_id, article, places, None, waste_type, stats, state)
 
 
 def main(apply: bool) -> None:
     db = SessionLocal()
     stats = RunStats()
     try:
-        index = place_index(db)
+        indexes: dict[str, dict[str, str]] = {}
         rows = db.execute(text("""
             SELECT id, raw_text, published_at, linked_site_id, removed_places FROM reports
             WHERE source_type = 'NEWS_SCRAPE' AND verification_status <> 'REJECTED'
@@ -62,14 +62,18 @@ def main(apply: bool) -> None:
 
         for row in rows:
             title, _, body = row.raw_text.partition("\n")
-            if not mentions_region(row.raw_text):
+            # Each story is read against the places of the focus state it names most.
+            states = states_mentioned(row.raw_text)
+            if not states:
                 continue
+            state = states[0]
+            index = indexes.setdefault(state, place_index(db, state))
             ex = rules.extract(title, body, index)
             if not ex["is_dumping_related"]:
                 continue
             removed = {normalise(p) for p in row.removed_places}
             wanted = [p for p in ex["location_mentions"] if not rules.is_whole_area(p) and normalise(p) not in removed]
-            located = [(p, resolve_in_gazetteer(p, db)) for p in wanted]
+            located = [(p, resolve_in_gazetteer(p, db, state)) for p in wanted]
             located = [(p, g) for p, g in located if g is not None]
             if not located:
                 continue
@@ -81,7 +85,7 @@ def main(apply: bool) -> None:
             places = [p for p, _ in located]
             print(f"{title[:70]}\n    {', '.join(places)}")
             if apply:
-                _add_pins(db, row, places, located[0][1], waste_type_to_enum(ex["waste_type"]), stats)
+                _add_pins(db, row, places, located[0][1], waste_type_to_enum(ex["waste_type"]), stats, state)
                 db.commit()
 
         if apply:

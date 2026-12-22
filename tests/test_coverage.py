@@ -47,20 +47,20 @@ def test_general_feeds_judge_the_whole_article(monkeypatch):
 
 
 def test_areas_are_found_and_named_the_official_way():
-    assert rules.find_areas("Refuse heaps in Port Harcourt", "") == ["Port Harcourt"]
-    assert rules.find_areas("Dump in Obio/Akpor", "") == ["Obio-Akpor"]
-    assert rules.find_areas("Refuse at Omumma", "") == ["Omuma"]
-    assert rules.find_areas("Refuse heaps", "Residents of Emuoha and Eleme complained.") == ["Emohua", "Eleme"]
+    assert rules.find_areas("Refuse heaps in Port Harcourt", "") == ["RI-port-harcourt"]
+    assert rules.find_areas("Dump in Obio/Akpor", "") == ["RI-obio-akpor"]
+    assert rules.find_areas("Refuse at Omumma", "") == ["RI-omuma"]
+    assert rules.find_areas("Refuse heaps", "Residents of Emuoha and Eleme complained.") == ["RI-emohua", "RI-eleme"]
 
 
 def test_a_street_named_after_an_area_is_not_that_area():
     assert rules.find_areas("Refuse blocks Ikwerre Road", "") == []
-    assert rules.find_areas("Refuse blocks Ikwerre Road in Port Harcourt", "") == ["Port Harcourt"]
+    assert rules.find_areas("Refuse blocks Ikwerre Road in Port Harcourt", "") == ["RI-port-harcourt"]
 
 
 def test_tai_needs_to_be_clearly_the_lga():
     assert rules.find_areas("Mr Tai spoke about refuse", "") == []
-    assert rules.find_areas("Refuse dump in Tai LGA", "") == ["Tai"]
+    assert rules.find_areas("Refuse dump in Tai LGA", "") == ["RI-tai"]
 
 
 def test_the_state_alone_is_no_area():
@@ -70,3 +70,14 @@ def test_the_state_alone_is_no_area():
 def test_a_story_is_counted_against_three_areas_at_most():
     text = "Port Harcourt, Obio-Akpor, Eleme, Oyigbo and Etche"
     assert len(rules.find_areas(text, "")) == rules.MAX_AREAS_PER_STORY
+
+
+def test_lagos_and_fct_areas_are_found_by_code():
+    assert rules.find_areas("Refuse heaps in Alimosho", "") == ["LA-alimosho"]
+    assert rules.find_areas("Dumpsite fire in Bwari", "Residents of AMAC also complained.") == ["FC-bwari", "FC-municipal-area-council"]
+    # Ojo is also a surname, so it needs "LGA" after it.
+    assert rules.find_areas("Mr Ojo spoke about refuse", "") == []
+
+
+def test_areas_stay_in_the_states_given():
+    assert rules.find_areas("Refuse in Surulere and Port Harcourt", "", ["LA"]) == ["LA-surulere"]
